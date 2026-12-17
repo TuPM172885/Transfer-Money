@@ -1,8 +1,13 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Serilog;
+using TransferMoney.AccountService.Api;
+using TransferMoney.AccountService.Consumers;
+using TransferMoney.AccountService.Data;
 using TransferMoney.Shared.Kafka;
 
-// Phase 1 skeleton: config, logging and a health endpoint only. Business logic comes in phase 2+.
+// Phase 2: account API + the two saga consumers (debit, credit). No outbox / processed_messages yet (phase 3),
+// no refunds (phase 4), no Redis cache (phase 5).
 
 // Bootstrap logger: lets us log errors that happen before the host is built.
 Log.Logger = new LoggerConfiguration()
@@ -21,19 +26,36 @@ try
         .Enrich.WithProperty("Service", "AccountService")
         .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] [{Service}] {Message:lj}{NewLine}{Exception}"));
 
+    builder.Services.AddDbContext<AccountDbContext>(options => options
+        .UseNpgsql(builder.Configuration.GetConnectionString("Postgres"))
+        .UseSnakeCaseNamingConvention());
+
     builder.Services.AddKafkaOptions(builder.Configuration);
+    builder.Services.AddKafkaPublisher();
+    builder.Services.AddKafkaConsumer<TransferRequestedConsumer>();
+    builder.Services.AddKafkaConsumer<CreditRequestedConsumer>();
 
     var app = builder.Build();
+
+    // Local dev convenience: apply pending migrations and seed demo accounts at startup.
+    // In production you would run migrations as a separate deployment step (dotnet ef database update
+    // or a migration bundle), not from every app instance at the same time.
+    await using (var scope = app.Services.CreateAsyncScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<AccountDbContext>();
+        await db.Database.MigrateAsync();
+        await DemoAccounts.SeedAsync(db);
+    }
 
     app.UseSerilogRequestLogging();
 
     app.MapGet("/health", () => Results.Ok(new { status = "OK", service = "AccountService" }));
+    app.MapAccountEndpoints();
 
     var kafka = app.Services.GetRequiredService<IOptions<KafkaOptions>>().Value;
-    app.Logger.LogInformation("Kafka: {BootstrapServers}, clientId={ClientId}, groupId={GroupId}",
-        kafka.BootstrapServers, kafka.ClientId, kafka.GroupId);
+    app.Logger.LogInformation("Kafka: {BootstrapServers}, clientId={ClientId}", kafka.BootstrapServers, kafka.ClientId);
 
-    app.Run();
+    await app.RunAsync();
     return 0;
 }
 // HostAbortedException is thrown on purpose when EF Core tooling (dotnet ef) builds the host
@@ -45,5 +67,5 @@ catch (Exception ex) when (ex is not HostAbortedException)
 }
 finally
 {
-    Log.CloseAndFlush();
+    await Log.CloseAndFlushAsync();
 }
