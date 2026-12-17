@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Serilog;
 using TransferMoney.Shared.Contracts;
+using TransferMoney.Shared.Data;
 using TransferMoney.Shared.Inbox;
 using TransferMoney.Shared.Kafka;
 using TransferMoney.Shared.Outbox;
@@ -71,9 +72,13 @@ try
     // Local dev convenience: create transfer_db and apply pending migrations at startup.
     // In production you would run migrations as a separate deployment step instead.
     // Runs before app.Run(), i.e. before the consumers start, so they never see a missing table.
+    // Under a Postgres advisory lock (StartupMigrations), so instances starting at the same time do not race.
+    // Advisory lock key for migrating transfer_db: any constant nothing else uses; distinct per database/service so
+    // AccountService and TransferService never wait for each other.
+    const long TransferDbMigrationLockKey = 7_100_002;
     await using (var scope = app.Services.CreateAsyncScope())
     {
-        await scope.ServiceProvider.GetRequiredService<TransferDbContext>().Database.MigrateAsync();
+        await scope.ServiceProvider.GetRequiredService<TransferDbContext>().MigrateExclusiveAsync(TransferDbMigrationLockKey);
     }
 
     app.UseSerilogRequestLogging();
@@ -99,3 +104,4 @@ finally
 {
     Log.CloseAndFlush();
 }
+

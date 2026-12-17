@@ -46,7 +46,8 @@ public sealed class TransferRequestedHandler(
         // retry topic and finally the DLQ. Thrown before the transaction: nothing is written, a later replay succeeds.
         if (experiment.ThrowInDebitForAccountId is { } throwFor && throwFor == evt.FromAccountId)
         {
-            throw new InvalidOperationException("Experiment: forced handler failure");
+            throw new InvalidOperationException(
+                $"Experiment: debit from {evt.FromAccountId} fails on purpose (Experiments:ThrowInDebitForAccountId).");
         }
 
         // Any exception below disposes the transaction without commit = rollback of everything, including the

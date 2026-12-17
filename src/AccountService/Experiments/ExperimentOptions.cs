@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Options;
+
 namespace TransferMoney.AccountService.Experiments;
 
 /// <summary>
@@ -52,6 +54,26 @@ public sealed class ExperimentOptions
     /// </summary>
     public int ConsumerDelayMs { get; set; }
 
+    /// <summary>
+    /// Returns a description of the first invalid setting, or null when all settings are valid. Checked at startup
+    /// (<see cref="ExperimentOptionsValidator"/>, ValidateOnStart), so a negative delay stops the service with a clear
+    /// error instead of being silently ignored.
+    /// </summary>
+    public string? Validate()
+    {
+        if (ConsumerDelayMs < 0)
+        {
+            return $"Experiments:ConsumerDelayMs must be >= 0 (got {ConsumerDelayMs}).";
+        }
+
+        if (UnsafeDelayMs < 0)
+        {
+            return $"Experiments:UnsafeDelayMs must be >= 0 (got {UnsafeDelayMs}).";
+        }
+
+        return null;
+    }
+
     /// <summary>Human-readable list of the flags that are on, logged as Warnings at startup.</summary>
     public IEnumerable<string> DescribeActiveFlags()
     {
@@ -79,4 +101,11 @@ public sealed class ExperimentOptions
     /// <summary>The <see cref="ConsumerDelayMs"/> pause; returns immediately when the flag is off.</summary>
     public Task DelayConsumerAsync(CancellationToken ct) =>
         ConsumerDelayMs > 0 ? Task.Delay(ConsumerDelayMs, ct) : Task.CompletedTask;
+}
+
+/// <summary>Startup validation of <see cref="ExperimentOptions"/> (registered with ValidateOnStart in Program.cs).</summary>
+public sealed class ExperimentOptionsValidator : IValidateOptions<ExperimentOptions>
+{
+    public ValidateOptionsResult Validate(string? name, ExperimentOptions options) =>
+        options.Validate() is { } error ? ValidateOptionsResult.Fail(error) : ValidateOptionsResult.Success;
 }
