@@ -48,15 +48,15 @@ Có 3 service, mỗi service một database riêng (dùng chung một instance P
 1. **FE** gọi `POST /api/transfers { fromId, toId, amount }`, kèm header `Idempotency-Key`.
 2. **Transfer Service**:
    - Kiểm tra idempotency key trong Redis. Nếu key đã tồn tại thì trả lại kết quả cũ.
-   - Trong một transaction DB: insert `transfers` với trạng thái `PENDING`, đồng thời insert `outbox_messages` chứa event `TransferRequested`.
-   - Trả về `202 Accepted` kèm `transferId`.
-3. **Outbox Publisher** (BackgroundService) đọc các dòng outbox chưa gửi, publish lên topic `transfer.requested` với key = `fromId`, rồi đánh dấu đã gửi.
-4. **Account Service** consume `transfer.requested`:
-   - Kiểm tra bảng `processed_messages` để bỏ qua message trùng.
+   - Trong một transaction DB: insert `transfers` với trạng thái `PENDING`, đồng thời insert `outbox_messages` chứa event `TransferRequested` (key = `fromId`).
+   - Trả về `202 Accepted` kèm `transferId`. API không gọi Kafka, nên Kafka tắt thì API vẫn nhận request (không còn nhánh 503 "publish failed").
+3. **Outbox Publisher** (`OutboxPublisher<TDbContext>`, BackgroundService, có ở cả Transfer và Account Service) mỗi 500 ms (hoặc ngay khi app vừa ghi outbox) lấy tối đa 100 dòng `sent_at IS NULL` theo thứ tự `id` bằng `FOR UPDATE SKIP LOCKED`, publish lần lượt, đợi broker ack rồi set `sent_at`. Gửi lỗi thì dừng batch, tăng `attempts`, back-off. Đây là **at-least-once**: chết sau khi gửi nhưng trước khi đánh dấu thì event được gửi lại (cùng `eventId`). Chi tiết: ADR 0003.
+   - Từ giai đoạn 3, **không code nào publish trực tiếp** trong request hay consumer: mọi event đi ra (ở các bước dưới, "publish" nghĩa là "ghi vào outbox trong cùng transaction").
+4. **Account Service** consume `transfer.requested`, mỗi message một transaction theo thứ tự: insert `processed_messages` (`ON CONFLICT DO NOTHING`; 0 dòng = trùng → bỏ qua, commit offset) → `UPDATE` số dư + ledger → insert outbox → `COMMIT` → commit offset:
    - Đủ số dư thì trừ tiền và publish `account.debited`; không đủ thì publish `account.debit-failed`.
    - Sau khi trừ tiền, publish `CreditRequested` lên `account.credit-requested` (key = `toId`). Consumer của topic này cộng tiền cho `toId` rồi publish `account.credited`.
    - Nếu tài khoản đích không tồn tại hoặc bị khoá thì publish `account.credit-failed` **và** `RefundRequested` lên `account.refund-requested` (key = `fromId`). Bước compensation consume topic này, hoàn tiền cho `fromId` (ledger `REFUND`) rồi publish `account.refunded`.
-5. **Transfer Service** consume các event kết quả, cập nhật trạng thái, publish event cuối:
+5. **Transfer Service** consume các event kết quả (cũng qua `processed_messages`), cập nhật trạng thái và ghi event cuối vào outbox trong cùng transaction:
    - `account.debited` → `DEBITED`.
    - `account.credited` → `COMPLETED`, publish `transfer.completed`.
    - `account.debit-failed` → `FAILED`, publish `transfer.failed`.
@@ -87,8 +87,8 @@ Mỗi topic domain chỉ chứa **một** loại event; topic retry/DLQ chứa b
 - `ledger_entries(id, account_id, transfer_id, amount, type DEBIT/CREDIT/REFUND, created_at)` — sổ cái, chỉ insert, không update. Unique index `(transfer_id, type)`: mỗi transfer tối đa một dòng mỗi loại.
 - Ràng buộc `CHECK (balance >= 0)` trên `accounts`.
 - Mọi thay đổi số dư là một câu `UPDATE` có điều kiện (ví dụ `SET balance = balance - @a ... WHERE id = @id AND balance >= @a`), không đọc-rồi-ghi trong C#. Chi tiết: `docs/adr/0002-balance-concurrency.md`.
-- `processed_messages(event_id PK, processed_at)`
-- `outbox_messages(id, topic, key, payload jsonb, created_at, sent_at)`
+- `processed_messages(event_id uuid, consumer_group text, processed_at, PK(event_id, consumer_group))` — inbox chống xử lý trùng; ghi trong cùng transaction với thay đổi nghiệp vụ. Không xoá ở MVP (ADR 0003, vấn đề mở 5).
+- `outbox_messages(id bigserial PK, event_id uuid UNIQUE, topic text, message_key text, event_type text, payload bytea, created_at, sent_at NULL, attempts int, last_error text NULL)` + partial index trên `id WHERE sent_at IS NULL`. `payload` là đúng byte do `EventSerializer` tạo ra (xem bằng `convert_from(payload, 'UTF8')`). Dòng đã gửi bị relay xoá sau 7 ngày. Chi tiết: `docs/adr/0003-outbox-and-idempotent-consumers.md`.
 
 **transfer_db**
 - `transfers(id, from_id, to_id, amount, status, failure_reason, created_at, updated_at)` — `status`: `PENDING`, `DEBITED`, `REFUNDING`, `COMPLETED`, `FAILED`.
@@ -147,7 +147,7 @@ transfer-money/
 | **0. Hạ tầng** (0.5 ngày) | docker-compose, script tạo topic, mở Kafka UI | Broker, topic, partition |
 | **1. Hello Kafka** (1 ngày) | Console producer/consumer bằng .NET, gửi có key và không có key | Partitioning, consumer group, offset |
 | **2. Happy path** (2–3 ngày) | Transfer API → Kafka → Account trừ/cộng tiền → cập nhật trạng thái (chưa outbox) | Event-driven flow, serialize event |
-| **3. Độ tin cậy** (2–3 ngày) | Outbox, idempotent consumer, commit offset thủ công, `EnableIdempotence=true`, `Acks=All` | At-least-once, exactly-once "về mặt nghiệp vụ" |
+| **3. Độ tin cậy** (2–3 ngày) | Bảng `outbox_messages` + `OutboxPublisher` (SKIP LOCKED, at-least-once) ở Transfer và Account Service; bỏ mọi publish trực tiếp và nhánh 503 của API; inbox `processed_messages` trong mọi consumer (insert trước, rồi nghiệp vụ, rồi outbox, commit DB rồi mới commit offset); giữ `EnableIdempotence=true`, `Acks=All`. Thiết kế: ADR 0003 | At-least-once, exactly-once "về mặt hiệu ứng", vì sao producer idempotent không thay được inbox |
 | **4. Saga & lỗi** (2 ngày) | Debit-failed, credit-failed và hoàn tiền; retry topic và DLQ | Compensation, poison message |
 | **5. Redis + FE** (2 ngày) | Idempotency key, cache số dư, SignalR, UI React | Tích hợp end-to-end |
 | **6. Thí nghiệm** (tuỳ ý) | Xem mục 10 | Hiểu sâu cách Kafka vận hành |

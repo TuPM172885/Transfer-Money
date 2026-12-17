@@ -1,10 +1,12 @@
 # Bài 02 – Happy path: saga theo choreography (Phase 2)
 
+> **Lưu ý (cập nhật sau phase 3):** bài này mô tả code ở **phase 2** (commit `a85aa0c`). Từ đó code đã đổi: mọi chỗ `PublishAsync` trực tiếp sau khi commit DB đã được thay bằng **transactional outbox** + `processed_messages` (xem [bài 03](03-outbox-idempotency.md)), và nhánh `503 "publish failed"` của API đã bị bỏ. Những chỗ trỏ tới code **không còn tồn tại** được ghi rõ là "ở phase 2 (commit `a85aa0c`)" (xem bằng `git show a85aa0c:<đường dẫn>`); các tham chiếu tới code còn tồn tại đã được cập nhật số dòng.
+
 ## 1. Đã làm gì
 
 Lần đầu tiên tiền thật sự "chạy" qua Kafka. Hai service mới, mỗi service một database riêng, chỉ nói chuyện với nhau qua topic:
 
-- **Transfer Service** (`src/TransferService`, cổng 5001): `POST /api/transfers` ghi dòng `PENDING` vào `transfer_db`, publish `TransferRequested`, trả `202 Accepted`. Sau đó nó consume 5 topic kết quả của Account Service và đẩy trạng thái transfer đi tiếp (`PENDING → DEBITED → COMPLETED`), cuối cùng publish `TransferCompleted` / `TransferFailed`.
+- **Transfer Service** (`src/TransferService`, cổng 5001): `POST /api/transfers` ghi dòng `PENDING` vào `transfer_db`, publish `TransferRequested` (ở phase 2 publish trực tiếp; giờ là ghi vào outbox, bài 03), trả `202 Accepted`. Sau đó nó consume 5 topic kết quả của Account Service và đẩy trạng thái transfer đi tiếp (`PENDING → DEBITED → COMPLETED`), cuối cùng publish `TransferCompleted` / `TransferFailed`.
 - **Account Service** (`src/AccountService`, cổng 5002): consume `transfer.requested` để **trừ tiền**, consume `account.credit-requested` để **cộng tiền**, mỗi bước ghi sổ cái (`ledger_entries`) trong cùng transaction với việc đổi số dư rồi publish event kết quả. Có thêm API đọc: `GET /api/accounts`, `/api/accounts/{id}`, `/api/accounts/{id}/ledger`.
 - **`KafkaConsumerWorker<TEvent>`** (`src/Shared/Kafka/KafkaConsumerWorker.cs`): khung chung cho mọi consumer (consume → xử lý → commit, retry khi lỗi).
 - **`TransferStateMachine`** (`src/TransferService/Saga/TransferStateMachine.cs`): bảng chuyển trạng thái xử lý event tới lệch thứ tự.
@@ -56,11 +58,11 @@ Nhánh lỗi trừ tiền (có thật trong code phase 2): không đủ tiền /
 
 | Event | Topic | Key | Lý do chọn key |
 |---|---|---|---|
-| `TransferRequested` | `transfer.requested` | `fromAccountId` | Mọi lệnh trừ tiền của một tài khoản vào cùng partition, được xử lý theo thứ tự gửi. Publish ở `src/TransferService/Api/TransferEndpoints.cs:91` |
-| `AccountDebited` | `account.debited` | `transferId` | Các event của cùng một transfer cùng partition thì giữ thứ tự. `TransferRequestedConsumer.cs:83` |
-| `CreditRequested` | `account.credit-requested` | `toAccountId` | Mọi lệnh cộng tiền của một tài khoản đích vào cùng partition. `TransferRequestedConsumer.cs:94` |
-| `AccountCredited` | `account.credited` | `transferId` | `CreditRequestedConsumer.cs:73` |
-| `TransferCompleted/Failed` | `transfer.completed/failed` | `transferId` | `src/TransferService/Saga/TransferEventHandler.cs:126` |
+| `TransferRequested` | `transfer.requested` | `fromAccountId` | Mọi lệnh trừ tiền của một tài khoản vào cùng partition, được xử lý theo thứ tự gửi. Ở phase 2 publish trực tiếp ở `TransferEndpoints.cs:91` (commit `a85aa0c`); giờ ghi vào outbox ở `src/TransferService/Api/TransferEndpoints.cs:247` |
+| `AccountDebited` | `account.debited` | `transferId` | Các event của cùng một transfer cùng partition thì giữ thứ tự. ở phase 2: `TransferRequestedConsumer.cs:83`; giờ outbox, dòng 82 |
+| `CreditRequested` | `account.credit-requested` | `toAccountId` | Mọi lệnh cộng tiền của một tài khoản đích vào cùng partition. ở phase 2: `:94`; giờ outbox, dòng 93 |
+| `AccountCredited` | `account.credited` | `transferId` | ở phase 2: `:73`; giờ outbox, `CreditRequestedConsumer.cs:79` |
+| `TransferCompleted/Failed` | `transfer.completed/failed` | `transferId` | ở phase 2: `:126`; giờ outbox, `src/TransferService/Saga/TransferEventHandler.cs:144` |
 
 Key chỉ cho **thứ tự trong một partition của một topic**. Nó *không* chống được race giữa các topic: một tài khoản bị trừ (topic A), được cộng (topic B) cùng lúc. Chống race là việc của DB (mục 2.6).
 
@@ -80,52 +82,52 @@ Hai quy tắc từ bài 01 áp dụng ở đây:
 
 Hệ quả thiết kế: **mỗi service một group id riêng, mọi instance của service dùng chung group id đó**. Nếu đặt nhầm hai service chung một group id thì chúng chia nhau message và mỗi service chỉ thấy một nửa. Nếu mỗi instance một group id khác nhau thì mọi instance đều xử lý mọi message (trừ tiền N lần!).
 
-Quan sát thú vị khi chạy thật: mỗi `KafkaConsumerWorker` tạo **một consumer riêng cho một topic** (`KafkaConsumerWorker.cs:114-115`), nên Account Service có 2 consumer và Transfer Service có 5 consumer, mỗi cái một `consumer-id` khác nhau nhưng cùng tên group (xem output mục 4).
+Quan sát thú vị khi chạy thật: mỗi `KafkaConsumerWorker` tạo **một consumer riêng cho một topic** (`KafkaConsumerWorker.cs:123-124`), nên Account Service có 2 consumer và Transfer Service có 5 consumer, mỗi cái một `consumer-id` khác nhau nhưng cùng tên group (xem output mục 4).
 
 ### 2.4 Vòng lặp của `KafkaConsumerWorker`: consume → handle → commit
 
 `src/Shared/Kafka/KafkaConsumerWorker.cs`:
 
 ```
-Subscribe(topic)                                  (dòng 115)
+Subscribe(topic)                                  (dòng 124)
 loop:
-   Consume(ct)          chặn tới khi có message   (dòng 126)
-   Deserialize          hỏng -> poison, commit bỏ qua      (dòng 167-182)
-   HandleAsync(...)     trong 1 DI scope/message (dòng 188-191)
-      ok     -> Commit(offset+1)                  (dòng 204-207)
-      throw  -> RetryLaterAsync                   (dòng 198-201, 210-240)
+   Consume(ct)          chặn tới khi có message   (dòng 135)
+   Deserialize          hỏng -> poison, commit bỏ qua      (dòng 184-199)
+   HandleAsync(...)     trong 1 DI scope/message (dòng 205-208)
+      ok     -> Commit(offset+1)                  (dòng 223-224)
+      throw  -> RetryLaterAsync                   (dòng 215-219, 227-271)
                   Seek về đúng offset đó, Delay 1s -> 2s -> 5s -> 5s...
 ```
 
 Các điểm cần hiểu:
 
-- **`Consume()` chặn**, nên `ExecuteAsync` bọc vòng lặp trong `Task.Run` (dòng 106-110): nếu không, `BackgroundService` đầu tiên chặn luôn việc khởi động cả host.
-- **Mỗi message một DI scope** (dòng 188): `DbContext` (scoped) mới tinh cho mỗi message, không lẫn trạng thái giữa các message. Giống mỗi HTTP request một scope trong ASP.NET.
-- **Lỗi → seek lùi + backoff, không commit**: `consumer.Seek(result.TopicPartitionOffset)` (dòng 228) đặt con trỏ đọc của partition về đúng message vừa lỗi, nên `Consume()` kế tiếp trả lại chính nó. Vì sao Seek thay vì vòng `while` retry ngay tại chỗ? Vì Seek vẫn quay lại gọi `Consume()`, nên consumer vẫn "còn sống" trong group (không vượt `max.poll.interval.ms`) và rebalance vẫn được xử lý. `_failures` (dòng 55) đếm số lần thử theo partition để chọn độ trễ (`GetRetryDelay`, dòng 98-103). Hạn chế đã ghi `TODO phase 4`: retry vô hạn và **chặn cả consumer** (dòng 237-239); một message hỏng chặn mọi partition của consumer đó. Phase 4 chuyển sang retry topic và DLQ.
-- **Message không parse được** (`JsonException`, `UnknownEventTypeException`) là "poison message": retry bao nhiêu lần cũng hỏng, nếu không commit thì kẹt partition vĩnh viễn. Hiện tại log lỗi rồi commit bỏ qua (dòng 173-182); phase 4 sẽ gửi vào DLQ trước khi commit.
-- **Commit thất bại** (thường do rebalance lấy mất partition) chỉ log cảnh báo (dòng 242-254): người sở hữu mới đọc lại message, tức là trùng, và handler phải chịu được việc trùng.
+- **`Consume()` chặn**, nên `ExecuteAsync` bọc vòng lặp trong `Task.Run` (dòng 115-119): nếu không, `BackgroundService` đầu tiên chặn luôn việc khởi động cả host.
+- **Mỗi message một DI scope** (dòng 205): `DbContext` (scoped) mới tinh cho mỗi message, không lẫn trạng thái giữa các message. Giống mỗi HTTP request một scope trong ASP.NET.
+- **Lỗi → seek lùi + backoff, không commit**: `consumer.Seek(result.TopicPartitionOffset)` (dòng 259) đặt con trỏ đọc của partition về đúng message vừa lỗi, nên `Consume()` kế tiếp trả lại chính nó. Vì sao Seek thay vì vòng `while` retry ngay tại chỗ? Vì Seek vẫn quay lại gọi `Consume()`, nên consumer vẫn "còn sống" trong group (không vượt `max.poll.interval.ms`) và rebalance vẫn được xử lý. `_failures` (dòng 57) đếm số lần thử theo partition để chọn độ trễ (`GetRetryDelay`, dòng 107-112). Hạn chế đã ghi `TODO phase 4`: retry vô hạn và **chặn cả consumer** (dòng 268-270); một message hỏng chặn mọi partition của consumer đó. Phase 4 chuyển sang retry topic và DLQ.
+- **Message không parse được** (`JsonException`, `UnknownEventTypeException`) là "poison message": retry bao nhiêu lần cũng hỏng, nếu không commit thì kẹt partition vĩnh viễn. Hiện tại log lỗi rồi commit bỏ qua (dòng 190-198); phase 4 sẽ gửi vào DLQ trước khi commit.
+- **Commit thất bại** (thường do rebalance lấy mất partition) chỉ log cảnh báo (dòng 273-286): người sở hữu mới đọc lại message, tức là trùng, và handler phải chịu được việc trùng.
 
 #### Vì sao tuyệt đối không commit offset trước khi DB commit?
 
-Nhìn thứ tự trong code: `HandleAsync` (bao gồm `tx.CommitAsync`) **xong rồi** mới tới `Commit(consumer, result)` ở dòng 207. Thử đảo ngược:
+Nhìn thứ tự trong code: `HandleAsync` (bao gồm `tx.CommitAsync`) **xong rồi** mới tới `Commit(consumer, result)` ở dòng 224. Thử đảo ngược:
 
 | Thứ tự | Crash ngay giữa hai bước | Kết quả |
 |---|---|---|
 | Commit offset → ghi DB | Offset đã "đã đọc", DB chưa có gì | Khởi động lại bỏ qua message: **mất lệnh trừ tiền**, transfer treo mãi. At-most-once |
 | Ghi DB → commit offset (đang dùng) | DB đã trừ tiền, offset chưa commit | Khởi động lại đọc lại message: **xử lý hai lần**. At-least-once |
 
-Hệ thống tiền chọn at-least-once rồi bắt handler idempotent (xử lý hai lần = một lần). Ở phase 2, tầng chống trùng là unique index `ledger_entries(transfer_id, type)` (`AccountDbContext.cs:40`): lần ghi thứ hai vi phạm `23505`, bắt ở `TransferRequestedConsumer.cs:58` và `CreditRequestedConsumer.cs:58`, rollback (huỷ luôn cả `UPDATE` số dư), không publish gì, return để worker commit offset. Phase 3 thêm `processed_messages` làm tầng đầu tiên.
+Hệ thống tiền chọn at-least-once rồi bắt handler idempotent (xử lý hai lần = một lần). Ở phase 2, tầng chống trùng là unique index `ledger_entries(transfer_id, type)` (`AccountDbContext.cs:42`): lần ghi thứ hai vi phạm `23505`, bắt ở `TransferRequestedConsumer.cs:105` và `CreditRequestedConsumer.cs:90`, rollback (huỷ luôn cả `UPDATE` số dư), không publish gì, return để worker commit offset. Phase 3 thêm `processed_messages` làm tầng đầu tiên.
 
 ### 2.5 Máy trạng thái và event tới lệch thứ tự
 
 Transfer Service nghe 5 topic khác nhau và Kafka **không** bảo đảm thứ tự giữa các topic. Với một transfer thành công, `account.credited` có thể được xử lý **trước** `account.debited`: hai event do hai bước độc lập của Account Service sinh ra, nằm ở hai topic với hai consumer chạy song song. Nên không thể viết "debited → DEBITED, credited → COMPLETED" một cách ngây thơ.
 
-`TransferStateMachine.Evaluate(trạng_thái_hiện_tại, event)` (`TransferStateMachine.cs:66`) là một hàm thuần: mọi cặp (trạng thái, event) đều có đáp án, thuộc 4 loại (`TransitionKind`, dòng 7-20): `Transition` (đổi trạng thái), `Duplicate` (event trùng), `Late` (event tới muộn, bước sau đã xong rồi), `Impossible` (tổ hợp không thể xảy ra, log Error). Ví dụ:
+`TransferStateMachine.Evaluate(trạng_thái_hiện_tại, event)` (`TransferStateMachine.cs:66`; từ phase 3 có thêm trạng thái `REFUNDING`) là một hàm thuần: mọi cặp (trạng thái, event) đều có đáp án, thuộc 4 loại (`TransitionKind`, dòng 7-20): `Transition` (đổi trạng thái), `Duplicate` (event trùng), `Late` (event tới muộn, bước sau đã xong rồi), `Impossible` (tổ hợp không thể xảy ra, log Error). Ví dụ:
 
 - `AccountDebited` khi đang `PENDING` → `DEBITED`; khi đã `COMPLETED` → `Late` (dòng 68-74).
 - `AccountCredited` khi đang `PENDING` (tới trước debited) → thẳng `COMPLETED`, vì tiền đã thật sự chuyển (dòng 84-92).
 
-**`COMPLETED` và `FAILED` là trạng thái hấp thụ (absorbing)**: một khi đã vào đó, không event nào đẩy transfer đi tiếp nữa; event tới muộn thành no-op. Điều quan trọng: no-op vẫn **return bình thường** để worker commit offset (`TransferEventHandler.cs:38-44`). Nếu handler ném exception vì "event này không hợp lệ ở trạng thái này", worker sẽ retry đúng message đó mãi mãi và kẹt cả partition. "Muộn" là chuyện bình thường của hệ phân tán, không phải lỗi.
+**`COMPLETED` và `FAILED` là trạng thái hấp thụ (absorbing)**: một khi đã vào đó, không event nào đẩy transfer đi tiếp nữa; event tới muộn thành no-op. Điều quan trọng: no-op vẫn **return bình thường** để worker commit offset (`TransferEventHandler.cs:57-64`). Nếu handler ném exception vì "event này không hợp lệ ở trạng thái này", worker sẽ retry đúng message đó mãi mãi và kẹt cả partition. "Muộn" là chuyện bình thường của hệ phân tán, không phải lỗi.
 
 Bảng đầy đủ nằm ở ADR 0001 mục 6.
 
@@ -139,45 +141,45 @@ acc.Balance -= 30;                          // A tính 70, B tính 80 (trừ 20)
 await db.SaveChangesAsync();                // ghi 70 rồi ghi 80: mất một lần trừ (lost update)
 ```
 
-Cách của dự án (`src/AccountService/Data/BalanceCommands.cs:24-33`):
+Cách của dự án (`src/AccountService/Data/BalanceCommands.cs:24-40`):
 
 ```sql
 UPDATE accounts SET balance = balance - @amount, version = version + 1, updated_at = now()
 WHERE id = @id AND status = 'ACTIVE' AND balance >= @amount;
 ```
 
-Postgres khoá dòng khi `UPDATE`; transaction thứ hai chờ, rồi **đánh giá lại `WHERE` trên giá trị mới**. Không bao giờ có hai bên cùng thấy số dư cũ. Số dòng bị ảnh hưởng (`rows == 1`) chính là kết quả "trừ được hay không", không cần SELECT trước. Cộng tiền tương tự (`BalanceCommands.cs:40-49`). Thêm hai lớp lưới an toàn: unique index ledger (chống trừ trùng) và `CHECK (balance >= 0)` (`AccountDbContext.cs:20`).
+Postgres khoá dòng khi `UPDATE`; transaction thứ hai chờ, rồi **đánh giá lại `WHERE` trên giá trị mới**. Không bao giờ có hai bên cùng thấy số dư cũ. Số dòng bị ảnh hưởng (`rows == 1`) chính là kết quả "trừ được hay không", không cần SELECT trước. Cộng tiền tương tự (`BalanceCommands.cs:48-58`). Thêm hai lớp lưới an toàn: unique index ledger (chống trừ trùng) và `CHECK (balance >= 0)` (`AccountDbContext.cs:22`).
 
-Cùng kỹ thuật được dùng cho trạng thái transfer (`TransferEventHandler.cs:72-92`): `UPDATE transfers SET status = @new WHERE id = @id AND status IN (...)` với danh sách `IN` suy ra từ chính state machine (`AllowedFrom`, `TransferStateMachine.cs:123`). 0 dòng nghĩa là có consumer khác (của topic khác) vừa đổi trạng thái giữa lúc SELECT và UPDATE, nên đọc lại và quyết định lại (vòng `for` ở dòng 26, `MaxAttempts = 2`). Bạn sẽ thấy nó xảy ra thật ở mục 4.
+Cùng kỹ thuật được dùng cho trạng thái transfer (`TransferEventHandler.cs:97-117`): `UPDATE transfers SET status = @new WHERE id = @id AND status IN (...)` với danh sách `IN` suy ra từ chính state machine (`AllowedFrom`, `TransferStateMachine.cs:123`). 0 dòng nghĩa là có consumer khác (của topic khác) vừa đổi trạng thái giữa lúc SELECT và UPDATE, nên đọc lại và quyết định lại (vòng `for` ở dòng 32, `MaxAttempts = 2`). Bạn sẽ thấy nó xảy ra thật ở mục 4.
 
 ### 2.7 Dual-write: lỗ hổng cố ý để lại cho phase 3
 
-Mỗi chỗ trong code vừa **ghi DB** vừa **publish Kafka** là hai thao tác riêng biệt, không có transaction chung. Nếu tiến trình chết, hoặc Kafka lỗi, đúng vào khoảng giữa hai thao tác thì DB nói một đằng, Kafka nói một nẻo. `KafkaEventPublisher.cs:15-19` và comment ở từng chỗ đều thừa nhận điều này. Có 4 điểm cụ thể:
+Mỗi chỗ trong code vừa **ghi DB** vừa **publish Kafka** là hai thao tác riêng biệt, không có transaction chung. Nếu tiến trình chết, hoặc Kafka lỗi, đúng vào khoảng giữa hai thao tác thì DB nói một đằng, Kafka nói một nẻo. `KafkaEventPublisher.cs` (comment `remarks`) và comment ở từng chỗ đều thừa nhận điều này. Có 4 điểm cụ thể (**số dòng dưới đây là của code ở phase 2, commit `a85aa0c`**; xem lại bằng `git show a85aa0c:<đường dẫn>`. Giờ cả bốn đã được vá bằng outbox, xem bài 03 mục 2.1):
 
-**Điểm 1: Transfer Service tạo transfer** (`TransferEndpoints.cs:72` ghi DB, `:91` publish)
+**Điểm 1: Transfer Service tạo transfer** (ở phase 2 (commit `a85aa0c`): `TransferEndpoints.cs:72` ghi DB, `:91` publish)
 - Process chết giữa dòng 72 và 91: transfer nằm ở `PENDING` mãi mãi, Account Service không bao giờ biết. Không ai phát hiện.
 - Kafka không nhận kịp (timeout) → vào `catch` (dòng 93): đánh dấu `FAILED` ở dòng 99-104 và trả 503. Nhưng **timeout không có nghĩa là message không tới broker**. Nếu message thật ra đã vào, Account Service vẫn trừ tiền Alice, còn transfer đã `FAILED`: `AccountDebited` bị coi là `Late`, `AccountCredited` rơi vào `Impossible` (dòng 84-92 `TransferStateMachine.cs`): tiền đã chuyển nhưng trạng thái nói "thất bại". Comment ở dòng 95-97 nói đúng chuyện này.
 
-**Điểm 2: trừ tiền** (`src/AccountService/Consumers/TransferRequestedConsumer.cs:71` commit DB, `:83` và `:94` publish)
+**Điểm 2: trừ tiền** (ở phase 2: `src/AccountService/Consumers/TransferRequestedConsumer.cs:71` commit DB, `:83` và `:94` publish)
 - Chết ngay sau `CommitAsync` ở dòng 71: tiền Alice đã bị trừ, ledger có dòng `DEBIT`, nhưng không có `AccountDebited` lẫn `CreditRequested`. Offset chưa commit nên message được đọc lại, nhưng lần này `TryDebitAsync` + insert ledger vi phạm unique index → nhánh "trùng" (dòng 58-68): rollback, **không publish gì**, return, commit offset. Sự kiện mất vĩnh viễn, tiền "treo" (đã trừ, không ai cộng cho Bob), transfer kẹt ở `PENDING`. Comment ở dòng 63-65 mô tả đúng kịch bản này.
 - Cùng hậu quả nếu `PublishAsync` ở dòng 83 ném exception (Kafka sập): worker retry → lần sau rơi vào nhánh "trùng" → không publish.
 - Biến thể: publish dòng 83 thành công, chết/lỗi trước dòng 94: transfer sang `DEBITED` nhưng không có lệnh cộng tiền cho Bob. Tiền treo.
 
-**Điểm 3: cộng tiền** (`src/AccountService/Consumers/CreditRequestedConsumer.cs:67` commit, `:73` publish)
+**Điểm 3: cộng tiền** (ở phase 2: `src/AccountService/Consumers/CreditRequestedConsumer.cs:67` commit, `:73` publish)
 - Y hệt điểm 2: Bob đã được cộng tiền, nhưng `AccountCredited` không bao giờ ra, transfer không bao giờ `COMPLETED`.
 
-**Điểm 4: event cuối** (`TransferEventHandler.cs:46` UPDATE, `:126` publish)
+**Điểm 4: event cuối** (ở phase 2: `TransferEventHandler.cs:46` UPDATE, `:126` publish)
 - Status đã `COMPLETED` trong DB nhưng `transfer.completed` chưa được gửi; message `account.credited` được đọc lại thì thành no-op vì đã ở trạng thái cuối (comment dòng 121-124). Notification không bao giờ nhận được thông báo.
 
 Điểm chung: **commit DB rồi mới publish** nghĩa là "xong DB, chưa kịp báo"; **publish rồi mới commit DB** thì ngược lại (event đã đi mà DB lại rollback: còn tệ hơn vì báo sai sự thật). Không thể tráo thứ tự để vá; không có thứ tự nào của hai thao tác độc lập là an toàn khi crash ở giữa.
 
-Cách phase 3 giải quyết (Transactional Outbox): **chỉ ghi một chỗ là DB**. Event được `INSERT` vào bảng `outbox_messages` cùng transaction với dữ liệu nghiệp vụ (hoặc cùng cả hai hoặc không cái nào), rồi một `BackgroundService` đọc outbox, publish, đánh dấu đã gửi, lặp lại cho tới khi thành công. Khi đó "duplicate" ở nhánh dòng 58 mới thật sự có nghĩa "đã gửi rồi". Đổi lại: có thể publish trùng, nên consumer phía sau cũng phải idempotent: nên phase 3 gồm cả `processed_messages`.
+Cách phase 3 giải quyết (Transactional Outbox): **chỉ ghi một chỗ là DB**. Event được `INSERT` vào bảng `outbox_messages` cùng transaction với dữ liệu nghiệp vụ (hoặc cùng cả hai hoặc không cái nào), rồi một `BackgroundService` đọc outbox, publish, đánh dấu đã gửi, lặp lại cho tới khi thành công. Khi đó "duplicate" ở nhánh "trùng" (dòng 58 ở phase 2) mới thật sự có nghĩa "đã gửi rồi". Đổi lại: có thể publish trùng, nên consumer phía sau cũng phải idempotent: nên phase 3 gồm cả `processed_messages`.
 
-Thêm một lỗ hổng *chức năng* (không phải dual-write) của phase 2: nếu tài khoản đích không tồn tại hoặc bị khoá, `CreditRequestedConsumer.cs:34-44` chỉ log lỗi và return: transfer ở lại `DEBITED`, tiền Alice đã mất mà không được hoàn. Phase 4 thêm `credit-failed` và hoàn tiền.
+Thêm một lỗ hổng *chức năng* (không phải dual-write) của phase 2: nếu tài khoản đích không tồn tại hoặc bị khoá, `CreditRequestedConsumer.cs:58-68` (hiện tại) chỉ log lỗi và return: transfer ở lại `DEBITED`, tiền Alice đã mất mà không được hoàn. Phase 4 thêm `credit-failed` và hoàn tiền.
 
 ## 3. Vì sao làm như vậy
 
-- **Choreography thay vì gọi HTTP đồng bộ giữa hai service**: nếu Transfer Service gọi thẳng Account Service qua HTTP thì Account sập là Transfer sập, và không có chỗ nào lưu "đang làm dở" nếu chết giữa chừng. Qua Kafka, message nằm sẵn trong log, Account Service sống dậy là đọc tiếp. Cái giá: kết quả không có ngay (nên API trả `202` và client phải poll, `TransferEndpoints.cs:115-117`), và phải xử lý event trùng, lệch thứ tự.
+- **Choreography thay vì gọi HTTP đồng bộ giữa hai service**: nếu Transfer Service gọi thẳng Account Service qua HTTP thì Account sập là Transfer sập, và không có chỗ nào lưu "đang làm dở" nếu chết giữa chừng. Qua Kafka, message nằm sẵn trong log, Account Service sống dậy là đọc tiếp. Cái giá: kết quả không có ngay (nên API trả `202` và client phải poll, `TransferEndpoints.cs:256-258`), và phải xử lý event trùng, lệch thứ tự.
 - **202 Accepted thay vì 201/200**: tiền chưa chuyển, chỉ mới bắt đầu. Trả 200 kèm "COMPLETED" là nói dối.
 - **Commit sau khi xử lý xong**: đã phân tích ở mục 2.4. Đảo lại là mất tiền.
 - **Mỗi topic một loại event + key khác nhau theo mục đích** (xem bảng 2.2): `fromAccountId`/`toAccountId` để có thứ tự theo tài khoản, `transferId` để các event của một transfer cùng partition; nhưng tính đúng vẫn do DB.
@@ -271,7 +273,7 @@ account.credited           Partition:2 Offset:2 eventType:AccountCredited    key
 transfer.completed         Partition:2 Offset:4 eventType:TransferCompleted  key=01a28240-... (transferId)
 ```
 
-Kiểm tra: key của `transfer.requested` là Alice, key của `account.credit-requested` là Bob, còn lại là transferId. Header `eventType` luôn có (`KafkaEventPublisher.cs:56`).
+Kiểm tra: key của `transfer.requested` là Alice, key của `account.credit-requested` là Bob, còn lại là transferId. Header `eventType` luôn có (`KafkaEventPublisher.cs:64`).
 
 ### 4.4 Xem consumer group và lag
 
@@ -312,7 +314,7 @@ Published TransferCompleted for transfer 01a28240-...
 **Bài 2 – Tự tay làm lỗi để xem retry.** Tạm thêm `throw new InvalidOperationException("boom");` vào đầu `TransferRequestedConsumer.HandleAsync`, chạy lại Account Service rồi gửi một transfer.
 - Gợi ý: đọc log để thấy `attempt 1, 2, 3...` và khoảng chờ 1s → 2s → 5s. Bỏ dòng `throw` đi (hot reload hoặc restart) và xem message có được xử lý tiếp không. Offset của nó đã được commit chưa (xem `LAG` trong `--describe`)? Trong lúc đang retry, gửi thêm một transfer thuộc partition khác: nó có bị chặn không? (Đọc `KafkaConsumerWorker.cs:237-239` rồi dự đoán trước khi thử.)
 
-**Bài 3 – Tái hiện dual-write.** Trong `TransferRequestedConsumer.cs`, chèn `await Task.Delay(15000, ct);` ngay trước `PublishAsync` đầu tiên (sau `tx.CommitAsync`). Gửi một transfer, và trong khoảng 15 giây đó, `kill -9` tiến trình Account Service. Khởi động lại.
-- Gợi ý: trước khi chạy hãy tự dự đoán: ledger của Alice có dòng `DEBIT` không? Số dư Alice? Trạng thái transfer sau 1 phút? Log Account Service khi khởi động lại in ra nhánh nào (đọc dòng 58-68)? Sau đó đối chiếu với mục 2.7 điểm 2. Bonus: tắt hẳn Kafka (`docker stop tm-kafka`) rồi gọi `POST /api/transfers`, xem API trả gì và trạng thái transfer là gì; rồi bật lại Kafka (`docker start tm-kafka`) và hỏi: nếu timeout đó thực ra đã đẩy được message đi, điều gì sẽ xảy ra? (Dòng 95-97 trong `TransferEndpoints.cs` gợi ý.)
+**Bài 3 – Tái hiện dual-write.** Bài này làm trên code phase 2: `git checkout a85aa0c` (hoặc `git worktree add ../tm-phase2 a85aa0c`), rồi trong `TransferRequestedConsumer.cs` chèn `await Task.Delay(15000, ct);` ngay trước `PublishAsync` đầu tiên (sau `tx.CommitAsync`). Trên code hiện tại hãy làm bài 1 của bài 03 thay thế. Gửi một transfer, và trong khoảng 15 giây đó, `kill -9` tiến trình Account Service. Khởi động lại.
+- Gợi ý: trước khi chạy hãy tự dự đoán: ledger của Alice có dòng `DEBIT` không? Số dư Alice? Trạng thái transfer sau 1 phút? Log Account Service khi khởi động lại in ra nhánh nào (đọc nhánh "trùng" ở code phase 2)? Sau đó đối chiếu với mục 2.7 điểm 2. Bonus: tắt hẳn Kafka (`docker stop tm-kafka`) rồi gọi `POST /api/transfers`, xem API trả gì và trạng thái transfer là gì; rồi bật lại Kafka (`docker start tm-kafka`) và hỏi: nếu timeout đó thực ra đã đẩy được message đi, điều gì sẽ xảy ra? (Comment trong `TransferEndpoints.cs` phase 2 gợi ý; trên code hiện tại API trả 202, xem bài 03 mục 4.1.)
 
 Bài 3 cố ý làm hỏng dữ liệu demo (Alice mất tiền mà Bob không được cộng): chạy `make reset && make up` (xoá sạch dữ liệu và tạo lại topic) rồi chạy lại hai service để về trạng thái sạch; tài khoản demo được seed lại khi Account Service khởi động.

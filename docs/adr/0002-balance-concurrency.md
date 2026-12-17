@@ -58,7 +58,7 @@ Cột `version` luôn được tăng ở cả hai cách, để dễ quan sát s�
 
 | Lớp | Ràng buộc | Chặn được gì |
 |---|---|---|
-| 1 | `processed_messages.event_id` là PK | Xử lý lại cùng một message (redelivery, replay) |
+| 1 | PK `processed_messages(event_id, consumer_group)` (ADR 0003) | Xử lý lại cùng một message (redelivery, replay) |
 | 2 | Unique index `ledger_entries(transfer_id, type)` | Trừ/cộng/hoàn tiền hai lần cho cùng một transfer, kể cả khi lớp 1 bị lọt (ví dụ cùng một lệnh nhưng `eventId` khác) |
 | 3 | `CHECK (balance >= 0)` trên `accounts` | Số dư âm do lỗi logic |
 

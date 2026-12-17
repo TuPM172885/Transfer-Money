@@ -19,7 +19,7 @@ public enum TransitionKind
     Impossible,
 }
 
-/// <summary>Which final event, if any, Transfer Service publishes after the status change is committed.</summary>
+/// <summary>Which final event, if any, Transfer Service writes to the outbox together with the status change.</summary>
 public enum OutgoingEvent
 {
     None,
@@ -31,7 +31,7 @@ public enum OutgoingEvent
 /// <param name="Kind">Transition or one of the no-op reasons.</param>
 /// <param name="NewStatus">Only set when <paramref name="Kind"/> is <see cref="TransitionKind.Transition"/>.</param>
 /// <param name="FailureReason">Written to <c>failure_reason</c> together with the new status (null = keep).</param>
-/// <param name="Outgoing">Final event to publish after the commit.</param>
+/// <param name="Outgoing">Final event to write to the outbox in the same transaction.</param>
 public sealed record TransitionDecision(
     TransitionKind Kind,
     TransferStatus? NewStatus = null,

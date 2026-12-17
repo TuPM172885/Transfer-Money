@@ -1,6 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using TransferMoney.Shared.Contracts;
-using TransferMoney.Shared.Kafka;
+using TransferMoney.Shared.Outbox;
 using TransferMoney.TransferService.Data;
 using TransferMoney.TransferService.Domain;
 
@@ -45,7 +45,7 @@ public static class TransferEndpoints
     private static async Task<IResult> CreateAsync(
         CreateTransferRequest request,
         TransferDbContext db,
-        IEventPublisher publisher,
+        IOutbox outbox,
         ILoggerFactory loggerFactory)
     {
         var logger = loggerFactory.CreateLogger(typeof(TransferEndpoints));
@@ -68,9 +68,6 @@ public static class TransferEndpoints
             UpdatedAt = now,
         };
 
-        db.Transfers.Add(transfer);
-        await db.SaveChangesAsync();
-
         var evt = new TransferRequested
         {
             CorrelationId = transfer.Id, // correlationId = transferId for the whole saga
@@ -79,34 +76,21 @@ public static class TransferEndpoints
             Amount = transfer.Amount,
         };
 
-        // DUAL WRITE (phase 2 limitation, on purpose): SaveChanges above and Publish below are two separate
-        // operations with no shared transaction. If the process dies between them, the transfer stays PENDING
-        // forever and Account Service never hears about it. Phase 3 fixes this with the transactional outbox:
-        // the event is inserted into outbox_messages in the same DB transaction as the transfer row.
-        try
+        // Transactional outbox: the transfer row and the TransferRequested event are written in ONE DB transaction.
+        // Both exist or neither does, so a crash can no longer leave a PENDING transfer whose event was never sent.
+        // Kafka is not touched here at all: OutboxPublisher sends the event right after the commit, and if Kafka is
+        // down it keeps retrying until it is back. The API therefore answers 202 even while Kafka is unavailable.
+        // (One SaveChanges with two INSERTs would also be atomic; the explicit transaction makes the boundary visible.)
+        await using (var tx = await db.Database.BeginTransactionAsync())
         {
+            db.Transfers.Add(transfer);
+
             // Key = fromAccountId: all debits of one account land on the same partition of transfer.requested,
             // so Account Service processes them in the order they were requested (ADR 0001 section 3).
-            // CancellationToken.None: a client disconnect must not abandon a publish half-way.
-            await publisher.PublishAsync(evt, transfer.FromAccountId, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            // Best effort: mark the transfer FAILED so it does not look in progress. Caveat: a timed-out
-            // publish may still have reached the broker. Account Service would then debit and we would ignore
-            // the late AccountDebited (FAILED is absorbing) - another dual-write problem the outbox removes.
-            logger.LogError(ex, "Publishing TransferRequested for transfer {TransferId} failed", transfer.Id);
-            await db.Transfers
-                .Where(t => t.Id == transfer.Id && t.Status == TransferStatus.Pending)
-                .ExecuteUpdateAsync(s => s
-                    .SetProperty(t => t.Status, TransferStatus.Failed)
-                    .SetProperty(t => t.FailureReason, "publish failed")
-                    .SetProperty(t => t.UpdatedAt, DateTimeOffset.UtcNow));
+            outbox.Add(evt, transfer.FromAccountId);
 
-            return Results.Problem(
-                title: "Transfer could not be started",
-                detail: "Kafka is unavailable. The transfer was marked FAILED; try again later.",
-                statusCode: StatusCodes.Status503ServiceUnavailable);
+            await db.SaveChangesAsync();
+            await tx.CommitAsync();
         }
 
         logger.LogInformation("Transfer {TransferId} accepted: {From} -> {To}, {Amount}",

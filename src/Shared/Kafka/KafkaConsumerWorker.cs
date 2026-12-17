@@ -15,7 +15,8 @@ namespace TransferMoney.Shared.Kafka;
 /// <remarks>
 /// <para>Delivery semantics: <b>at-least-once</b>. The offset is committed only after
 /// <see cref="HandleAsync"/> returned successfully, so a crash before the commit means the message is read
-/// again. Handlers must therefore be idempotent (phase 3: <c>processed_messages</c>).</para>
+/// again. Handlers must therefore be idempotent: mark the <c>eventId</c> in <c>processed_messages</c> with
+/// <c>IInbox.TryMarkProcessedAsync(evt.EventId, GroupId, ...)</c> in the same DB transaction as the business change.</para>
 /// <para>What happens to a message:</para>
 /// <list type="bullet">
 /// <item>Handler succeeds → offset committed.</item>
@@ -78,6 +79,12 @@ public abstract class KafkaConsumerWorker<TEvent> : BackgroundService
         _options = options;
         Logger = logger;
     }
+
+    /// <summary>
+    /// Consumer group id of this worker. Handlers pass it to <c>IInbox.TryMarkProcessedAsync</c>: deduplication
+    /// is per group, because two groups reading the same topic must each process every message once.
+    /// </summary>
+    protected string GroupId => _groupId;
 
     /// <summary>Logger passed to the constructor, available to derived classes.</summary>
     protected ILogger Logger { get; }

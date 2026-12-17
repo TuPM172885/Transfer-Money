@@ -24,12 +24,14 @@ public static class KafkaServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Registers <see cref="IEventPublisher"/> as a singleton <see cref="KafkaEventPublisher"/>
-    /// (one producer per process). Requires <see cref="AddKafkaOptions"/>.
+    /// Registers <see cref="IEventPublisher"/> and <see cref="IRawKafkaProducer"/>, both backed by the same
+    /// singleton <see cref="KafkaEventPublisher"/> (one producer per process). Requires <see cref="AddKafkaOptions"/>.
     /// </summary>
     public static IServiceCollection AddKafkaPublisher(this IServiceCollection services)
     {
-        services.TryAddSingleton<IEventPublisher, KafkaEventPublisher>();
+        services.TryAddSingleton<KafkaEventPublisher>();
+        services.TryAddSingleton<IEventPublisher>(sp => sp.GetRequiredService<KafkaEventPublisher>());
+        services.TryAddSingleton<IRawKafkaProducer>(sp => sp.GetRequiredService<KafkaEventPublisher>());
         return services;
     }
 

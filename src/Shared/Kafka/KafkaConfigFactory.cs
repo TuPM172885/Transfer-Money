@@ -32,10 +32,10 @@ public static class KafkaConfigFactory
         Partitioner = Partitioner.Murmur2Random,
 
         // How long ProduceAsync may keep retrying before it fails with a timeout (includes the time the
-        // broker is unreachable). The librdkafka default is 300 s: with Kafka down, POST /api/transfers would
-        // hang for 5 minutes, and a consumer that publishes inside its handler would block far longer than
-        // max.poll.interval.ms (300 s), get kicked out of its group and trigger a rebalance.
-        // 15 s fails fast; the caller then sees the error (API: 5xx, consumer: retry of the message).
+        // broker is unreachable). The librdkafka default is 300 s. Business code no longer produces directly
+        // (it writes to the outbox), but the outbox publisher holds a DB transaction with row locks while it
+        // waits for the ack, so it should not wait 5 minutes. 15 s fails fast; the publisher then backs off
+        // and retries the same row later.
         MessageTimeoutMs = 15_000,
     };
 

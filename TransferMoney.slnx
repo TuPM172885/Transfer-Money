@@ -13,6 +13,7 @@
     <Project Path="tests/AccountService.Tests/AccountService.Tests.csproj" />
     <Project Path="tests/EndToEnd.Tests/EndToEnd.Tests.csproj" />
     <Project Path="tests/Kafka.IntegrationTests/Kafka.IntegrationTests.csproj" />
+    <Project Path="tests/Reliability.Tests/Reliability.Tests.csproj" />
     <Project Path="tests/Shared.Tests/Shared.Tests.csproj" />
     <Project Path="tests/TransferService.Tests/TransferService.Tests.csproj" />
   </Folder>

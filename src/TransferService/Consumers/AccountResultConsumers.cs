@@ -15,7 +15,8 @@ namespace TransferMoney.TransferService.Consumers;
 /// <remarks>
 /// The logic lives in <see cref="TransferEventHandler"/>; these classes only bind a topic to it.
 /// Offsets are committed by <see cref="KafkaConsumerWorker{TEvent}"/> after the handler returns, i.e. after
-/// the status UPDATE succeeded (at-least-once). A no-op (late or duplicate event) also returns normally and is
+/// the handler's DB transaction (inbox mark + status UPDATE + outbox) committed (at-least-once delivery,
+/// deduplicated by processed_messages). A no-op (late or duplicate event) also returns normally and is
 /// committed; only real errors (DB down, ...) throw and are retried.
 /// </remarks>
 public abstract class AccountResultConsumer<TEvent>(
@@ -33,7 +34,7 @@ public abstract class AccountResultConsumer<TEvent>(
     public const string ServiceName = "transfer-service";
 
     protected override Task HandleAsync(TEvent evt, ConsumeResult<string, byte[]> raw, IServiceProvider services, CancellationToken ct) =>
-        services.GetRequiredService<TransferEventHandler>().HandleAsync(evt, ct);
+        services.GetRequiredService<TransferEventHandler>().HandleAsync(evt, GroupId, ct);
 }
 
 public sealed class AccountDebitedConsumer(IServiceScopeFactory scopeFactory, IOptions<KafkaOptions> options, ILogger<AccountDebitedConsumer> logger)
