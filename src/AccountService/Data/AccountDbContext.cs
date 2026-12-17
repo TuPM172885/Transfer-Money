@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
+using TransferMoney.Shared.Inbox;
+using TransferMoney.Shared.Outbox;
 
 namespace TransferMoney.AccountService.Data;
 
@@ -42,6 +44,10 @@ public sealed class AccountDbContext(DbContextOptions<AccountDbContext> options)
 
             entry.HasOne<Account>().WithMany().HasForeignKey(e => e.AccountId).OnDelete(DeleteBehavior.Restrict);
         });
+
+        // Phase 3: outbox_messages (events to publish) and processed_messages (idempotent consumers).
+        modelBuilder.AddOutbox();
+        modelBuilder.AddInbox();
     }
 
     /// <summary>Stores an enum as upper-case text (Active -> "ACTIVE"), matching the status values in docs/PLAN.md.</summary>

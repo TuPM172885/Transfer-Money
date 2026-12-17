@@ -1,14 +1,16 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Serilog;
+using TransferMoney.Shared.Inbox;
 using TransferMoney.Shared.Kafka;
+using TransferMoney.Shared.Outbox;
 using TransferMoney.TransferService.Api;
 using TransferMoney.TransferService.Consumers;
 using TransferMoney.TransferService.Data;
 using TransferMoney.TransferService.Saga;
 
-// Phase 2 (happy path): REST API + saga state machine driven by Account Service events.
-// No outbox / processed_messages yet (phase 3), no Redis idempotency key yet (phase 5).
+// Phase 3: REST API + saga state machine driven by Account Service events, with the transactional outbox
+// and an idempotent consumer (processed_messages). No Redis idempotency key yet (phase 5).
 
 // Bootstrap logger: lets us log errors that happen before the host is built.
 Log.Logger = new LoggerConfiguration()
@@ -27,14 +29,18 @@ try
         .Enrich.WithProperty("Service", "TransferService")
         .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] [{Service}] {Message:lj}{NewLine}{Exception}"));
 
-    builder.Services.AddDbContext<TransferDbContext>(options => options
+    builder.Services.AddDbContext<TransferDbContext>((services, options) => options
         .UseNpgsql(builder.Configuration.GetConnectionString("Postgres"))
-        .UseSnakeCaseNamingConvention());
+        .UseSnakeCaseNamingConvention()
+        // Wakes the outbox publisher right after a transaction with outbox rows commits.
+        .AddInterceptors(services.GetRequiredService<OutboxSignalInterceptor>()));
 
     builder.Services.AddKafkaOptions(builder.Configuration);
-    builder.Services.AddKafkaPublisher();
+    // Events are written to outbox_messages in the same transaction as the transfer; OutboxPublisher sends them.
+    builder.Services.AddOutbox<TransferDbContext>();
+    builder.Services.AddInbox<TransferDbContext>();
 
-    // One consumer per Account Service result topic, all in group "transfer-service".
+    // One consumer per Account Service result topic, each in its own group (ConsumerGroupNames.For).
     builder.Services.AddScoped<TransferEventHandler>();
     builder.Services.AddKafkaConsumer<AccountDebitedConsumer>();
     builder.Services.AddKafkaConsumer<AccountDebitFailedConsumer>();

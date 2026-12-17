@@ -38,7 +38,7 @@ app.MapPost("/demo", async (IEventPublisher publisher, CancellationToken ct) =>
 
 - `PublishAsync` chỉ trả về khi broker đã ghi xong (`Acks=All`). Lỗi gửi ném `ProduceException`.
 - Header `eventType` được thêm tự động.
-- **Giới hạn giai đoạn 2 – "dual write":** commit DB rồi mới publish là hai thao tác tách rời; nếu app chết ở giữa thì DB đã đổi mà event không bao giờ được gửi. Giai đoạn 3 sửa bằng transactional outbox.
+- **Không gọi `PublishAsync` ngay sau khi commit DB ("dual write")**: nếu app chết ở giữa thì DB đã đổi mà event không bao giờ được gửi. Code nghiệp vụ dùng `IOutbox` (`src/Shared/Outbox/`): ghi event vào `outbox_messages` trong cùng transaction, `OutboxPublisher` gửi sau và retry tới khi thành công.
 
 ## Nhận event
 
@@ -81,6 +81,6 @@ Worker làm gì với mỗi message:
 Lưu ý khi viết handler:
 
 - Mỗi message (và mỗi lần retry) có **một DI scope mới**: resolve `DbContext` từ `services`, không inject `DbContext` vào constructor của worker (worker là singleton).
-- Handler phải chịu được việc nhận trùng (at-least-once). Giai đoạn 3 thêm `processed_messages`.
+- Handler phải chịu được việc nhận trùng (at-least-once): gọi `IInbox.TryMarkProcessedAsync(evt.EventId, GroupId, ct)` (`src/Shared/Inbox/`) trong cùng transaction với thay đổi nghiệp vụ.
 - Muốn đổi thời gian chờ retry: override `GetRetryDelay(int attempt)`.
 - `Logger` (protected) dùng được trong handler; mọi log trong lúc xử lý tự có `Topic`, `Partition`, `Offset`.

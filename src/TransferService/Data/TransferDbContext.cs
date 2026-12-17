@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using TransferMoney.Shared.Inbox;
+using TransferMoney.Shared.Outbox;
 using TransferMoney.TransferService.Domain;
 
 namespace TransferMoney.TransferService.Data;
@@ -6,7 +8,7 @@ namespace TransferMoney.TransferService.Data;
 /// <summary>
 /// EF Core context for transfer_db. Table and column names are snake_case
 /// (UseSnakeCaseNamingConvention in Program.cs), e.g. <c>Transfer.FromAccountId</c> -> <c>from_account_id</c>.
-/// Phase 3 adds outbox_messages and processed_messages here.
+/// Also holds outbox_messages and processed_messages (phase 3, mapped by <c>AddOutbox</c> / <c>AddInbox</c>).
 /// </summary>
 public sealed class TransferDbContext(DbContextOptions<TransferDbContext> options) : DbContext(options)
 {
@@ -44,5 +46,8 @@ public sealed class TransferDbContext(DbContextOptions<TransferDbContext> option
             e.HasIndex(t => t.FromAccountId);
             e.HasIndex(t => t.ToAccountId);
         });
+
+        modelBuilder.AddOutbox();
+        modelBuilder.AddInbox();
     }
 }

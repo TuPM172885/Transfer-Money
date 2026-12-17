@@ -6,7 +6,7 @@ namespace TransferMoney.TransferService.Domain;
 /// </summary>
 public enum TransferStatus
 {
-    /// <summary>Accepted by the API, TransferRequested published, waiting for Account Service.</summary>
+    /// <summary>Accepted by the API, TransferRequested in the outbox, waiting for Account Service.</summary>
     Pending,
 
     /// <summary>Source account debited, waiting for the credit of the destination.</summary>
