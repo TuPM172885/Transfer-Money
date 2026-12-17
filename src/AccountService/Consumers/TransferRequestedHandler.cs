@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using TransferMoney.AccountService.Caching;
 using TransferMoney.AccountService.Data;
+using TransferMoney.AccountService.Experiments;
 using TransferMoney.Shared.Contracts;
 using TransferMoney.Shared.Inbox;
 using TransferMoney.Shared.Kafka;
@@ -28,11 +30,25 @@ public sealed class TransferRequestedHandler(
     IInbox inbox,
     IOutbox outbox,
     AccountCache cache,
+    IOptions<ExperimentOptions> experiments,
     ILogger<TransferRequestedHandler> logger) : IKafkaHandler<TransferRequested>
 {
     public async Task HandleAsync(TransferRequested evt, KafkaMessageContext context, CancellationToken ct)
     {
         var transferId = evt.CorrelationId;
+        var experiment = experiments.Value;
+
+        // EXPERIMENT ONLY (Experiments:ConsumerDelayMs, 0 by default): slow consumer, to build visible lag.
+        await experiment.DelayConsumerAsync(ct);
+
+        // EXPERIMENT ONLY (Experiments:ThrowInDebitForAccountId, unset by default): simulate a bug for one source
+        // account. InvalidOperationException counts as transient, so the message goes through in-place retries, the
+        // retry topic and finally the DLQ. Thrown before the transaction: nothing is written, a later replay succeeds.
+        if (experiment.ThrowInDebitForAccountId is { } throwFor && throwFor == evt.FromAccountId)
+        {
+            throw new InvalidOperationException(
+                $"Experiment: debit from {evt.FromAccountId} fails on purpose (Experiments:ThrowInDebitForAccountId).");
+        }
 
         // Any exception below disposes the transaction without commit = rollback of everything, including the
         // inbox row; the worker then retries the message.
@@ -58,7 +74,11 @@ public sealed class TransferRequestedHandler(
         }
 
         // 3. Conditional UPDATE (ADR 0002): 0 rows = missing, not active, or not enough money.
-        if (!await db.TryDebitAsync(evt.FromAccountId, evt.Amount, ct))
+        // (Experiments:UnsafeReadModifyWrite switches to the broken read-modify-write of PLAN 10.3 variant C.)
+        var debited = experiment.UnsafeReadModifyWrite
+            ? await db.UnsafeTryDebitAsync(evt.FromAccountId, evt.Amount, experiment.UnsafeDelayMs, ct)
+            : await db.TryDebitAsync(evt.FromAccountId, evt.Amount, ct);
+        if (!debited)
         {
             await CommitDebitFailedAsync(tx, evt, await GetDebitFailureReasonAsync(evt, ct), ct);
             return;

@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using TransferMoney.AccountService.Caching;
 using TransferMoney.AccountService.Data;
+using TransferMoney.AccountService.Experiments;
 using TransferMoney.Shared.Contracts;
 using TransferMoney.Shared.Inbox;
 using TransferMoney.Shared.Kafka;
@@ -20,11 +22,16 @@ public sealed class RefundRequestedHandler(
     IInbox inbox,
     IOutbox outbox,
     AccountCache cache,
+    IOptions<ExperimentOptions> experiments,
     ILogger<RefundRequestedHandler> logger) : IKafkaHandler<RefundRequested>
 {
     public async Task HandleAsync(RefundRequested evt, KafkaMessageContext context, CancellationToken ct)
     {
         var transferId = evt.CorrelationId;
+        var experiment = experiments.Value;
+
+        // EXPERIMENT ONLY (Experiments:ConsumerDelayMs, 0 by default): slow consumer, to build visible lag.
+        await experiment.DelayConsumerAsync(ct);
 
         await using var tx = await db.Database.BeginTransactionAsync(ct);
 
@@ -46,7 +53,11 @@ public sealed class RefundRequestedHandler(
         // 2. Credit back WITHOUT a status check (ADR 0002 section 2): the money must return even if the account was
         // locked in the meantime. 0 rows = the account no longer exists, which cannot happen in the MVP (accounts are
         // never deleted): throw, so the message goes through retry and lands in the DLQ for a human to look at.
-        if (!await db.RefundAsync(evt.AccountId, evt.Amount, ct))
+        // (Experiments:UnsafeReadModifyWrite switches to the broken read-modify-write of PLAN 10.3 variant C.)
+        var refunded = experiment.UnsafeReadModifyWrite
+            ? await db.UnsafeRefundAsync(evt.AccountId, evt.Amount, experiment.UnsafeDelayMs, ct)
+            : await db.RefundAsync(evt.AccountId, evt.Amount, ct);
+        if (!refunded)
         {
             throw new InvalidOperationException(
                 $"Refund of {evt.Amount} to {evt.AccountId} for transfer {transferId} failed: account does not exist.");
