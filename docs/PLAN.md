@@ -55,7 +55,8 @@ Có 3 service, mỗi service một database riêng (dùng chung một instance P
 4. **Account Service** consume `transfer.requested`, mỗi message một transaction theo thứ tự: insert `processed_messages` (`ON CONFLICT DO NOTHING`; 0 dòng = trùng → bỏ qua, commit offset) → `UPDATE` số dư + ledger → insert outbox → `COMMIT` → commit offset:
    - Đủ số dư thì trừ tiền và publish `account.debited`; không đủ thì publish `account.debit-failed`.
    - Sau khi trừ tiền, publish `CreditRequested` lên `account.credit-requested` (key = `toId`). Consumer của topic này cộng tiền cho `toId` rồi publish `account.credited`.
-   - Nếu tài khoản đích không tồn tại hoặc bị khoá thì publish `account.credit-failed` **và** `RefundRequested` lên `account.refund-requested` (key = `fromId`). Bước compensation consume topic này, hoàn tiền cho `fromId` (ledger `REFUND`) rồi publish `account.refunded`.
+   - Nếu tài khoản đích không tồn tại hoặc bị khoá thì publish `account.credit-failed` (key = `transferId`) **và** `RefundRequested` lên `account.refund-requested` (key = `fromId`), cả hai trong cùng transaction. Bước compensation (`RefundRequestedConsumer`) consume topic này, hoàn tiền cho `fromId` **không kiểm tra status** (tiền phải về kể cả khi nguồn vừa bị khoá), ghi ledger `REFUND` rồi publish `account.refunded` (chép `reason`). Chi tiết: ADR 0004 mục 1.
+   - **Lỗi khi xử lý message** (mọi consumer, ADR 0004): retry tại chỗ tối đa 3 lần → copy nguyên byte sang `<topic>.retry` và commit offset gốc → retry consumer thử lại sau 5 s, 30 s, 2 phút → hết 3 vòng thì sang `<topic>.dlq`. JSON hỏng / `eventType` lạ / `PoisonMessageException` vào thẳng `.dlq`. Message lỗi không được ghi inbox (transaction rollback) nên xử lý lại được; retry consumer ghi inbox bằng group của consumer chính.
 5. **Transfer Service** consume các event kết quả (cũng qua `processed_messages`), cập nhật trạng thái và ghi event cuối vào outbox trong cùng transaction:
    - `account.debited` → `DEBITED`.
    - `account.credited` → `COMPLETED`, publish `transfer.completed`.
@@ -73,12 +74,12 @@ Có 3 service, mỗi service một database riêng (dùng chung một instance P
 | `account.refund-requested` | 3 | fromAccountId | Account → Account (compensation) |
 | `account.debited`, `account.credited`, `account.debit-failed`, `account.credit-failed`, `account.refunded` | 3 | transferId | Account → Transfer |
 | `transfer.completed`, `transfer.failed` | 3 | transferId | Transfer → Notification |
-| `transfer.requested.retry`, `transfer.requested.dlq` | 1 | giữ key gốc | Account → (thủ công) |
+| `<topic>.retry`, `<topic>.dlq` cho **mỗi** topic được consume (10 topic trên, trừ `demo.hello` → 20 topic) | 1 | giữ key gốc | Consumer của topic gốc → retry consumer cùng service / DLQ (thủ công, replay) |
 | `demo.hello` | 3 | tuỳ chọn (có/không key) | Demo console giai đoạn 1 |
 
 Payload là JSON và luôn có: `eventId` (GUID, dùng để chống trùng), `eventType`, `occurredAt`, `correlationId` (= transferId). Message thiếu một trong các trường này (hoặc `eventId`/`correlationId` rỗng) bị coi là poison message và đi vào DLQ.
 
-Mỗi topic domain chỉ chứa **một** loại event; topic retry/DLQ chứa bản sao nguyên byte của message gốc. Tên topic, partition, key và ánh xạ `eventType` nằm trong `src/Shared/Contracts/` (`Topics`, `EventTypes`). Chi tiết lý do: `docs/adr/0001-event-contracts.md`. Key chỉ cho thứ tự trong một partition của một topic, không chống được race giữa các topic: xem `docs/adr/0002-balance-concurrency.md`.
+Mỗi topic domain chỉ chứa **một** loại event; topic retry/DLQ chứa bản sao nguyên byte của message gốc (giữ key và header gốc, thêm `x-original-topic/partition/offset`, `x-consumer-group`, `x-retry-count`, `x-retry-not-before`, `x-error`, `x-error-type`). Tên lấy bằng `Topics.RetryOf(topic)` / `Topics.DlqOf(topic)`; quy ước và đánh đổi (mất thứ tự theo key cho message đi qua retry): `docs/adr/0004-retry-and-dlq.md`. Tên topic, partition, key và ánh xạ `eventType` nằm trong `src/Shared/Contracts/` (`Topics`, `EventTypes`). Chi tiết lý do: `docs/adr/0001-event-contracts.md`. Key chỉ cho thứ tự trong một partition của một topic, không chống được race giữa các topic: xem `docs/adr/0002-balance-concurrency.md`.
 
 ## 5. Database (Postgres)
 
@@ -148,7 +149,7 @@ transfer-money/
 | **1. Hello Kafka** (1 ngày) | Console producer/consumer bằng .NET, gửi có key và không có key | Partitioning, consumer group, offset |
 | **2. Happy path** (2–3 ngày) | Transfer API → Kafka → Account trừ/cộng tiền → cập nhật trạng thái (chưa outbox) | Event-driven flow, serialize event |
 | **3. Độ tin cậy** (2–3 ngày) | Bảng `outbox_messages` + `OutboxPublisher` (SKIP LOCKED, at-least-once) ở Transfer và Account Service; bỏ mọi publish trực tiếp và nhánh 503 của API; inbox `processed_messages` trong mọi consumer (insert trước, rồi nghiệp vụ, rồi outbox, commit DB rồi mới commit offset); giữ `EnableIdempotence=true`, `Acks=All`. Thiết kế: ADR 0003 | At-least-once, exactly-once "về mặt hiệu ứng", vì sao producer idempotent không thay được inbox |
-| **4. Saga & lỗi** (2 ngày) | Debit-failed, credit-failed và hoàn tiền; retry topic và DLQ | Compensation, poison message |
+| **4. Saga & lỗi** (2 ngày) | Credit-failed → `AccountCreditFailed` + `RefundRequested`; `RefundRequestedConsumer` (ledger `REFUND`, `AccountRefunded`); `KafkaConsumerWorker`: retry tại chỗ 3 lần → `<topic>.retry` (5 s / 30 s / 2 phút, pause partition chờ `x-retry-not-before`) → `<topic>.dlq`; poison thẳng DLQ; retry consumer cho mọi topic được consume; công cụ replay DLQ. Thiết kế: ADR 0004 | Compensation, poison message, retry topic vs retry chặn, đánh đổi thứ tự |
 | **5. Redis + FE** (2 ngày) | Idempotency key, cache số dư, SignalR, UI React | Tích hợp end-to-end |
 | **6. Thí nghiệm** (tuỳ ý) | Xem mục 10 | Hiểu sâu cách Kafka vận hành |
 
@@ -161,7 +162,12 @@ transfer-money/
    - Biến thể B: **trộn trừ và cộng trên cùng một tài khoản** (ví dụ A→B, B→A, C→A chạy đồng thời) → trừ và cộng của A nằm ở 2 topic khác nhau nên chạy song song dù key đều là A. Số dư vẫn phải đúng.
    - Biến thể C (để thấy lỗi): tạm thay `UPDATE` có điều kiện bằng đọc-rồi-ghi trong C# (cờ chỉ dùng cho thí nghiệm) và chạy lại biến thể B → thấy lost update: tổng ledger không khớp số dư.
 4. **Tắt Kafka trong lúc gọi API** → API vẫn nhận request nhờ outbox; event được gửi khi Kafka hoạt động lại.
-5. **Gửi một message JSON hỏng** → message đi vào DLQ.
+5. **Message lỗi: poison, retry, DLQ** (ADR 0004).
+   - Gửi một message JSON hỏng (hoặc thiếu `eventId`) lên `transfer.requested` → vào thẳng `transfer.requested.dlq` (`x-retry-count = 0`, `x-error-type = System.Text.Json.JsonException`), partition gốc chạy tiếp ngay.
+   - Lỗi tạm thời: tắt Postgres vài giây khi đang chuyển tiền → message sang `transfer.requested.retry`, bật lại → vòng retry xử lý thành công, số dư đúng, không trừ hai lần.
+   - Lỗi vĩnh viễn (cờ thí nghiệm làm handler luôn ném) → thấy message đi qua 3 vòng (`x-retry-count` 1→2→3, cách nhau ~5 s, 30 s, 2 phút) rồi vào `.dlq`. Trong lúc đó các transfer khác cùng partition vẫn chạy (khác giai đoạn 3: retry chặn cả consumer).
+   - Replay: tắt cờ, chạy công cụ replay DLQ → message quay về topic gốc và được xử lý; replay lần hai bị inbox bỏ qua.
+   - Compensation: chuyển tiền tới tài khoản `LOCKED` → `DEBITED` → `REFUNDING` → `FAILED`, số dư nguồn trở lại như cũ, ledger có `DEBIT` + `REFUND`.
 6. **Reset offset** consumer group về đầu (`kafka-consumer-groups --reset-offsets`) để thấy replay; idempotency phải chặn được message trùng.
 7. **Theo dõi consumer lag** trên Kafka UI khi thêm `Thread.Sleep` vào consumer.
 
