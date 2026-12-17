@@ -219,7 +219,18 @@ public sealed class StackFixture : IAsyncLifetime
 
     public async Task<Guid> CreateTransferAsync(Guid from, Guid to, decimal amount)
     {
-        var response = await Transfers.PostTransferAsync(new { fromAccountId = from, toAccountId = to, amount });
+        // The Transfer Service's Redis multiplexer connects in the background (at start and after a Redis restart) and
+        // POST fails closed with 503 until then. Retrying with the SAME Idempotency-Key is safe: that is the point of it.
+        var body0 = new { fromAccountId = from, toAccountId = to, amount };
+        var key = Guid.NewGuid().ToString();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        var response = await Transfers.PostTransferAsync(body0, key);
+        while (response.StatusCode == System.Net.HttpStatusCode.ServiceUnavailable && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(200);
+            response = await Transfers.PostTransferAsync(body0, key);
+        }
+
         Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("PENDING", body.GetProperty("status").GetString());

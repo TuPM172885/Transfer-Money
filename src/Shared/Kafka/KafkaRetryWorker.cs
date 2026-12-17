@@ -117,14 +117,21 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
         }
         catch (KafkaException ex)
         {
-            Logger.LogWarning("Could not resume {Partitions}: {Reason}", string.Join(", ", partitions), ex.Error.Reason);
+            Logger.LogWarning("Could not resume {Partitions}: {Reason}", string.Join(", ", partitions),
+                ex is TopicPartitionException tpe ? string.Join("; ", tpe.Results.Select(r => $"{r.TopicPartition}: {r.Error.Code} {r.Error.Reason}")) : ex.Error.Reason);
         }
     }
 
     private static bool IsNotPausedOrUnknown(KafkaException ex) =>
-        ex.Error.Code is ErrorCode.Local_UnknownPartition or ErrorCode.Local_State or ErrorCode.Local_InvalidArg
-        || ex.Error.Reason.Contains("not paused", StringComparison.OrdinalIgnoreCase)
-        || ex.Error.Reason.Contains("unknown", StringComparison.OrdinalIgnoreCase);
+        ex is TopicPartitionException tpe && tpe.Results.Count > 0
+            // Resume reports per-partition errors; the top-level reason is a generic "An error occurred ...".
+            ? tpe.Results.All(r => !r.Error.IsError || IsNotPausedOrUnknown(r.Error))
+            : IsNotPausedOrUnknown(ex.Error);
+
+    private static bool IsNotPausedOrUnknown(Error error) =>
+        error.Code is ErrorCode.Local_UnknownPartition or ErrorCode.Local_State or ErrorCode.Local_InvalidArg
+        || error.Reason.Contains("not paused", StringComparison.OrdinalIgnoreCase)
+        || error.Reason.Contains("unknown", StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc />
     protected override async Task ProcessAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> result, CancellationToken ct)
