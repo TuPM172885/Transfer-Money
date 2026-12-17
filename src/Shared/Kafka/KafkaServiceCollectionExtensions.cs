@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 
 namespace TransferMoney.Shared.Kafka;
 
@@ -18,6 +20,28 @@ public static class KafkaServiceCollectionExtensions
                 $"{KafkaOptions.SectionName}:BootstrapServers is required.")
             .ValidateOnStart();
 
+        return services;
+    }
+
+    /// <summary>
+    /// Registers <see cref="IEventPublisher"/> as a singleton <see cref="KafkaEventPublisher"/>
+    /// (one producer per process). Requires <see cref="AddKafkaOptions"/>.
+    /// </summary>
+    public static IServiceCollection AddKafkaPublisher(this IServiceCollection services)
+    {
+        services.TryAddSingleton<IEventPublisher, KafkaEventPublisher>();
+        return services;
+    }
+
+    /// <summary>
+    /// Registers a consumer worker (a subclass of <see cref="KafkaConsumerWorker{TEvent}"/>) as a hosted
+    /// service: it starts with the app and stops (leaving the consumer group) on shutdown.
+    /// Requires <see cref="AddKafkaOptions"/>. Call once per worker.
+    /// </summary>
+    public static IServiceCollection AddKafkaConsumer<TWorker>(this IServiceCollection services)
+        where TWorker : class, IHostedService
+    {
+        services.AddHostedService<TWorker>();
         return services;
     }
 

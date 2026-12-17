@@ -30,6 +30,13 @@ public static class KafkaConfigFactory
         // land on different partitions depending on which client produced it, breaking per-key order.
         // Murmur2Random = murmur2 for keyed messages, random partition for messages without a key.
         Partitioner = Partitioner.Murmur2Random,
+
+        // How long ProduceAsync may keep retrying before it fails with a timeout (includes the time the
+        // broker is unreachable). The librdkafka default is 300 s: with Kafka down, POST /api/transfers would
+        // hang for 5 minutes, and a consumer that publishes inside its handler would block far longer than
+        // max.poll.interval.ms (300 s), get kicked out of its group and trigger a rebalance.
+        // 15 s fails fast; the caller then sees the error (API: 5xx, consumer: retry of the message).
+        MessageTimeoutMs = 15_000,
     };
 
     /// <summary>
@@ -60,6 +67,12 @@ public static class KafkaConfigFactory
             // Where to start when this group has never committed an offset for a partition.
             // Earliest = read the topic from the start; Latest would skip existing messages.
             AutoOffsetReset = AutoOffsetReset.Earliest,
+
+            // Incremental (cooperative) rebalancing: when a member joins or leaves, only the partitions
+            // that actually move are revoked; the others keep being consumed. The default eager strategies
+            // (range/roundrobin) revoke every partition of every member first ("stop-the-world").
+            // The revoked/assigned handlers then receive only the partitions that changed.
+            PartitionAssignmentStrategy = PartitionAssignmentStrategy.CooperativeSticky,
         };
     }
 }
