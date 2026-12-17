@@ -9,7 +9,7 @@ App chỉ là cái cớ. Thứ cần học là các khái niệm Kafka sau, và 
 | Khái niệm Kafka | Gắn với phần nào trong app |
 |---|---|
 | Topic, partition, message key | Các event chuyển tiền, key = `accountId` |
-| Thứ tự message trong một partition | Hai giao dịch trên cùng một tài khoản luôn được xử lý lần lượt, không bị race condition |
+| Thứ tự message trong một partition | Các lệnh trừ tiền của cùng một tài khoản được xử lý theo thứ tự gửi. Lưu ý: thứ tự chỉ có trong một partition của một topic; trừ/cộng/hoàn tiền nằm ở các topic khác nhau nên chống race phải làm ở DB (ADR 0002) |
 | Consumer group, rebalance | Chạy 2–3 instance của Account Service cùng lúc |
 | Offset, commit thủ công | Chỉ commit sau khi ghi DB thành công |
 | At-least-once, idempotent consumer | Message bị giao trùng thì không trừ tiền hai lần |
@@ -28,15 +28,16 @@ Transfer Service (.NET) ──► Postgres: transfer_db
    │  outbox → Kafka
    ▼
 ┌──────────── Kafka (KRaft, 1 broker) ────────────┐
-│ transfer.requested   account.debited            │
-│ account.credited     account.debit-failed       │
-│ account.credit-failed transfer.completed/failed │
-│ *.retry  *.dlq                                  │
+│ transfer.requested   account.credit-requested   │
+│ account.debited      account.debit-failed       │
+│ account.credited     account.credit-failed      │
+│ account.refund-requested  account.refunded      │
+│ transfer.completed/failed   *.retry  *.dlq      │
 └─────────────────────────────────────────────────┘
    ▲               ▲
 Account Service   Notification Service
-(Postgres:        (SignalR push lên FE,
- account_db,       xoá cache Redis)
+(Postgres:        (SignalR push lên FE)
+ account_db,
  Redis cache)
 ```
 
@@ -53,9 +54,15 @@ Có 3 service, mỗi service một database riêng (dùng chung một instance P
 4. **Account Service** consume `transfer.requested`:
    - Kiểm tra bảng `processed_messages` để bỏ qua message trùng.
    - Đủ số dư thì trừ tiền và publish `account.debited`; không đủ thì publish `account.debit-failed`.
-   - Sau khi trừ tiền, phát lệnh cộng tiền cho `toId` (key = `toId`) rồi publish `account.credited`. Nếu tài khoản đích bị khoá thì publish `account.credit-failed`, và bước compensation hoàn tiền cho `fromId`.
-5. **Transfer Service** consume các event kết quả, cập nhật trạng thái `COMPLETED` / `FAILED`, publish `transfer.completed` / `transfer.failed`.
-6. **Notification Service** consume event cuối, xoá cache số dư trong Redis và gửi thông báo qua SignalR để FE cập nhật realtime.
+   - Sau khi trừ tiền, publish `CreditRequested` lên `account.credit-requested` (key = `toId`). Consumer của topic này cộng tiền cho `toId` rồi publish `account.credited`.
+   - Nếu tài khoản đích không tồn tại hoặc bị khoá thì publish `account.credit-failed` **và** `RefundRequested` lên `account.refund-requested` (key = `fromId`). Bước compensation consume topic này, hoàn tiền cho `fromId` (ledger `REFUND`) rồi publish `account.refunded`.
+5. **Transfer Service** consume các event kết quả, cập nhật trạng thái, publish event cuối:
+   - `account.debited` → `DEBITED`.
+   - `account.credited` → `COMPLETED`, publish `transfer.completed`.
+   - `account.debit-failed` → `FAILED`, publish `transfer.failed`.
+   - `account.credit-failed` → `REFUNDING` (đang hoàn tiền); `account.refunded` → `FAILED`, publish `transfer.failed`.
+   - Các event này nằm trên các topic khác nhau nên có thể tới lệch thứ tự; `COMPLETED` và `FAILED` là trạng thái cuối, event tới muộn là no-op nhưng vẫn commit offset. Bảng chuyển trạng thái đầy đủ: ADR 0001 mục 6.
+6. **Notification Service** consume event cuối và gửi thông báo qua SignalR để FE cập nhật realtime. Notification **không** đụng tới Redis: cache số dư do Account Service tự xoá (mục 6).
 
 ## 4. Thiết kế topic
 
@@ -63,28 +70,34 @@ Có 3 service, mỗi service một database riêng (dùng chung một instance P
 |---|---|---|---|
 | `transfer.requested` | 3 | fromAccountId | Transfer → Account |
 | `account.credit-requested` | 3 | toAccountId | Account → Account |
-| `account.debited`, `account.credited`, `account.debit-failed`, `account.credit-failed` | 3 | transferId | Account → Transfer |
+| `account.refund-requested` | 3 | fromAccountId | Account → Account (compensation) |
+| `account.debited`, `account.credited`, `account.debit-failed`, `account.credit-failed`, `account.refunded` | 3 | transferId | Account → Transfer |
 | `transfer.completed`, `transfer.failed` | 3 | transferId | Transfer → Notification |
 | `transfer.requested.retry`, `transfer.requested.dlq` | 1 | giữ key gốc | Account → (thủ công) |
+| `demo.hello` | 3 | tuỳ chọn (có/không key) | Demo console giai đoạn 1 |
 
-Payload là JSON và luôn có: `eventId` (GUID, dùng để chống trùng), `eventType`, `occurredAt`, `correlationId` (= transferId).
+Payload là JSON và luôn có: `eventId` (GUID, dùng để chống trùng), `eventType`, `occurredAt`, `correlationId` (= transferId). Message thiếu một trong các trường này (hoặc `eventId`/`correlationId` rỗng) bị coi là poison message và đi vào DLQ.
+
+Mỗi topic domain chỉ chứa **một** loại event; topic retry/DLQ chứa bản sao nguyên byte của message gốc. Tên topic, partition, key và ánh xạ `eventType` nằm trong `src/Shared/Contracts/` (`Topics`, `EventTypes`). Chi tiết lý do: `docs/adr/0001-event-contracts.md`. Key chỉ cho thứ tự trong một partition của một topic, không chống được race giữa các topic: xem `docs/adr/0002-balance-concurrency.md`.
 
 ## 5. Database (Postgres)
 
 **account_db**
 - `accounts(id, owner_name, balance numeric(18,2), status, version, updated_at)`
-- `ledger_entries(id, account_id, transfer_id, amount, type DEBIT/CREDIT/REFUND, created_at)` — sổ cái, chỉ insert, không update.
+- `ledger_entries(id, account_id, transfer_id, amount, type DEBIT/CREDIT/REFUND, created_at)` — sổ cái, chỉ insert, không update. Unique index `(transfer_id, type)`: mỗi transfer tối đa một dòng mỗi loại.
+- Ràng buộc `CHECK (balance >= 0)` trên `accounts`.
+- Mọi thay đổi số dư là một câu `UPDATE` có điều kiện (ví dụ `SET balance = balance - @a ... WHERE id = @id AND balance >= @a`), không đọc-rồi-ghi trong C#. Chi tiết: `docs/adr/0002-balance-concurrency.md`.
 - `processed_messages(event_id PK, processed_at)`
 - `outbox_messages(id, topic, key, payload jsonb, created_at, sent_at)`
 
 **transfer_db**
-- `transfers(id, from_id, to_id, amount, status, failure_reason, created_at, updated_at)`
+- `transfers(id, from_id, to_id, amount, status, failure_reason, created_at, updated_at)` — `status`: `PENDING`, `DEBITED`, `REFUNDING`, `COMPLETED`, `FAILED`.
 - `outbox_messages`, `processed_messages` — giống account_db.
 
 ## 6. Redis dùng vào việc gì
 
 - **Idempotency key** của API, TTL 24h.
-- **Cache số dư** khi đọc `GET /accounts/{id}` (cache-aside), xoá cache khi có event thay đổi số dư.
+- **Cache số dư** khi đọc `GET /accounts/{id}` (cache-aside). Account Service tự xoá key cache của tài khoản ngay sau khi commit transaction thay đổi số dư (trừ, cộng, hoàn tiền). Không service nào khác ghi hay xoá cache này.
 - (Tuỳ chọn) **Rate limit** số lần chuyển tiền trên mỗi tài khoản mỗi phút.
 
 ## 7. Tech stack
@@ -123,6 +136,7 @@ transfer-money/
 ├── web/                        # React app
 └── docs/
     ├── PLAN.md                 # File này
+    ├── adr/                    # Architecture Decision Records
     └── experiments.md          # Ghi chép kết quả các thí nghiệm
 ```
 
@@ -142,7 +156,10 @@ transfer-money/
 
 1. **Chạy 3 instance Account Service** để quan sát rebalance; chạy 4 instance trên 3 partition để thấy một instance nằm không.
 2. **Kill consumer giữa chừng** (trước khi commit offset) → kiểm tra có bị trừ tiền hai lần không. Kỳ vọng: không, nhờ `processed_messages`.
-3. **Bắn 100 giao dịch song song từ cùng một tài khoản** → số dư cuối phải đúng (nhờ key = accountId). Đổi key thành random để thấy lỗi xảy ra.
+3. **Bắn 100 giao dịch song song từ cùng một tài khoản** → số dư cuối phải đúng, không âm, và tổng ledger khớp số dư. Thứ tự trừ tiền đi theo key = accountId; tính đúng của số dư là nhờ `UPDATE` có điều kiện ở DB (ADR 0002).
+   - Biến thể A: đổi key thành random → các lệnh trừ rải ra 3 partition, thứ tự trừ thay đổi (lệnh nào bị từ chối vì hết tiền sẽ khác) nhưng số dư vẫn đúng.
+   - Biến thể B: **trộn trừ và cộng trên cùng một tài khoản** (ví dụ A→B, B→A, C→A chạy đồng thời) → trừ và cộng của A nằm ở 2 topic khác nhau nên chạy song song dù key đều là A. Số dư vẫn phải đúng.
+   - Biến thể C (để thấy lỗi): tạm thay `UPDATE` có điều kiện bằng đọc-rồi-ghi trong C# (cờ chỉ dùng cho thí nghiệm) và chạy lại biến thể B → thấy lost update: tổng ledger không khớp số dư.
 4. **Tắt Kafka trong lúc gọi API** → API vẫn nhận request nhờ outbox; event được gửi khi Kafka hoạt động lại.
 5. **Gửi một message JSON hỏng** → message đi vào DLQ.
 6. **Reset offset** consumer group về đầu (`kafka-consumer-groups --reset-offsets`) để thấy replay; idempotency phải chặn được message trùng.

@@ -1,0 +1,17 @@
+<Project>
+
+  <!-- Settings shared by every .NET project in this repo (src/, samples/, tests/). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- NuGet audit warnings (a package has a known vulnerability) stay warnings: a new advisory
+         published upstream must not suddenly break the local build. Still read and act on them. -->
+    <WarningsNotAsErrors>NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors>
+    <!-- e.g. src/TransferService -> namespace TransferMoney.TransferService -->
+    <RootNamespace>TransferMoney.$(MSBuildProjectName)</RootNamespace>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/HelloKafka.Consumer/HelloKafka.Consumer.csproj" />
+    <Project Path="samples/HelloKafka.Producer/HelloKafka.Producer.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/AccountService/AccountService.csproj" />
+    <Project Path="src/NotificationService/NotificationService.csproj" />
+    <Project Path="src/Shared/Shared.csproj" />
+    <Project Path="src/TransferService/TransferService.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Kafka.IntegrationTests/Kafka.IntegrationTests.csproj" />
+    <Project Path="tests/Shared.Tests/Shared.Tests.csproj" />
+  </Folder>
+</Solution>
