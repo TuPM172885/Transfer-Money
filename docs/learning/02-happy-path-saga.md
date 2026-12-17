@@ -2,13 +2,15 @@
 
 > **Lưu ý (cập nhật sau phase 3):** bài này mô tả code ở **phase 2** (commit `a85aa0c`). Từ đó code đã đổi: mọi chỗ `PublishAsync` trực tiếp sau khi commit DB đã được thay bằng **transactional outbox** + `processed_messages` (xem [bài 03](03-outbox-idempotency.md)), và nhánh `503 "publish failed"` của API đã bị bỏ. Những chỗ trỏ tới code **không còn tồn tại** được ghi rõ là "ở phase 2 (commit `a85aa0c`)" (xem bằng `git show a85aa0c:<đường dẫn>`); các tham chiếu tới code còn tồn tại đã được cập nhật số dòng.
 
+> **Cập nhật sau phase 4:** các lớp đã đổi tên và tách ra. `TransferRequestedConsumer` → `TransferRequestedHandler`, `CreditRequestedConsumer` → `CreditRequestedHandler` (cùng thư mục `src/AccountService/Consumers/`, cùng triển khai `IKafkaHandler<TEvent>`). Vòng lặp consume nay nằm ở `KafkaWorkerBase<TEvent>`; `KafkaConsumerWorker<TEvent>` chỉ còn chính sách lỗi của topic gốc, cộng thêm `KafkaRetryWorker<TEvent>` cho topic `.retry` (xem [bài 04](04-saga-compensation-retry-dlq.md)). `GetRetryDelay` đã bị xoá (thay bằng `KafkaRetryOptions.GetInPlaceDelay`). **Mọi chỗ trỏ `TransferRequestedConsumer.cs:N`, `CreditRequestedConsumer.cs:N`, `KafkaConsumerWorker.cs:N` trong bài này là số dòng của code phase 3 (commit `df7918e`)**: xem bằng `git show df7918e:src/AccountService/Consumers/TransferRequestedConsumer.cs` hoặc `git show df7918e:src/Shared/Kafka/KafkaConsumerWorker.cs`. Tên lớp không kèm số dòng đã được sửa theo code hiện tại.
+
 ## 1. Đã làm gì
 
 Lần đầu tiên tiền thật sự "chạy" qua Kafka. Hai service mới, mỗi service một database riêng, chỉ nói chuyện với nhau qua topic:
 
 - **Transfer Service** (`src/TransferService`, cổng 5001): `POST /api/transfers` ghi dòng `PENDING` vào `transfer_db`, publish `TransferRequested` (ở phase 2 publish trực tiếp; giờ là ghi vào outbox, bài 03), trả `202 Accepted`. Sau đó nó consume 5 topic kết quả của Account Service và đẩy trạng thái transfer đi tiếp (`PENDING → DEBITED → COMPLETED`), cuối cùng publish `TransferCompleted` / `TransferFailed`.
 - **Account Service** (`src/AccountService`, cổng 5002): consume `transfer.requested` để **trừ tiền**, consume `account.credit-requested` để **cộng tiền**, mỗi bước ghi sổ cái (`ledger_entries`) trong cùng transaction với việc đổi số dư rồi publish event kết quả. Có thêm API đọc: `GET /api/accounts`, `/api/accounts/{id}`, `/api/accounts/{id}/ledger`.
-- **`KafkaConsumerWorker<TEvent>`** (`src/Shared/Kafka/KafkaConsumerWorker.cs`): khung chung cho mọi consumer (consume → xử lý → commit, retry khi lỗi).
+- **`KafkaConsumerWorker<TEvent>`** (`src/Shared/Kafka/KafkaConsumerWorker.cs`): ở phase 2/3 là khung chung cho mọi consumer (consume → xử lý → commit, retry khi lỗi). Từ phase 4 vòng lặp chung nằm ở `KafkaWorkerBase`, `KafkaConsumerWorker` chỉ giữ chính sách lỗi (bài 04).
 - **`TransferStateMachine`** (`src/TransferService/Saga/TransferStateMachine.cs`): bảng chuyển trạng thái xử lý event tới lệch thứ tự.
 
 Cố ý **chưa** làm (và bài này chỉ ra chỗ hở): outbox, `processed_messages` (phase 3), hoàn tiền / retry / DLQ (phase 4), Redis và FE (phase 5).
@@ -40,7 +42,7 @@ Client        Transfer Service            Kafka                       Account Se
   |                       |                  |    key = transferId           |
   |                       |                  |<-- CreditRequested -----------| account.credit-requested
   |                       |                  |    key = toAccountId          |
-  |                       |                  |--------------------- consume -|  (CreditRequestedConsumer)
+  |                       |                  |--------------------- consume -|  (CreditRequestedHandler)
   |                       |                  |   BEGIN; UPDATE balance++;    |
   |                       |                  |   INSERT ledger CREDIT; COMMIT|
   |                       |                  |<-- AccountCredited -----------| account.credited
@@ -82,11 +84,11 @@ Hai quy tắc từ bài 01 áp dụng ở đây:
 
 Hệ quả thiết kế: **mỗi service một group id riêng, mọi instance của service dùng chung group id đó**. Nếu đặt nhầm hai service chung một group id thì chúng chia nhau message và mỗi service chỉ thấy một nửa. Nếu mỗi instance một group id khác nhau thì mọi instance đều xử lý mọi message (trừ tiền N lần!).
 
-Quan sát thú vị khi chạy thật: mỗi `KafkaConsumerWorker` tạo **một consumer riêng cho một topic** (`KafkaConsumerWorker.cs:123-124`), nên Account Service có 2 consumer và Transfer Service có 5 consumer, mỗi cái một `consumer-id` khác nhau nhưng cùng tên group (xem output mục 4).
+Quan sát thú vị khi chạy thật: mỗi `KafkaConsumerWorker` tạo **một consumer riêng cho một topic** (`KafkaConsumerWorker.cs:123-124` ở phase 3, `df7918e`; nay là `BuildConsumer`/`ConsumeLoopAsync` trong `KafkaWorkerBase.cs`), nên Account Service có 2 consumer và Transfer Service có 5 consumer, mỗi cái một `consumer-id` khác nhau nhưng cùng tên group (xem output mục 4).
 
 ### 2.4 Vòng lặp của `KafkaConsumerWorker`: consume → handle → commit
 
-`src/Shared/Kafka/KafkaConsumerWorker.cs`:
+`src/Shared/Kafka/KafkaConsumerWorker.cs` ở phase 3 (`df7918e`; xem `git show df7918e:src/Shared/Kafka/KafkaConsumerWorker.cs`). Các số dòng dưới đây thuộc bản đó. Hiện nay vòng lặp nằm ở `KafkaWorkerBase.ConsumeLoopAsync`, còn phần xử lý lỗi (retry topic, DLQ, không còn retry vô hạn) ở bài 04:
 
 ```
 Subscribe(topic)                                  (dòng 124)
@@ -175,7 +177,7 @@ Mỗi chỗ trong code vừa **ghi DB** vừa **publish Kafka** là hai thao tá
 
 Cách phase 3 giải quyết (Transactional Outbox): **chỉ ghi một chỗ là DB**. Event được `INSERT` vào bảng `outbox_messages` cùng transaction với dữ liệu nghiệp vụ (hoặc cùng cả hai hoặc không cái nào), rồi một `BackgroundService` đọc outbox, publish, đánh dấu đã gửi, lặp lại cho tới khi thành công. Khi đó "duplicate" ở nhánh "trùng" (dòng 58 ở phase 2) mới thật sự có nghĩa "đã gửi rồi". Đổi lại: có thể publish trùng, nên consumer phía sau cũng phải idempotent: nên phase 3 gồm cả `processed_messages`.
 
-Thêm một lỗ hổng *chức năng* (không phải dual-write) của phase 2: nếu tài khoản đích không tồn tại hoặc bị khoá, `CreditRequestedConsumer.cs:58-68` (hiện tại) chỉ log lỗi và return: transfer ở lại `DEBITED`, tiền Alice đã mất mà không được hoàn. Phase 4 thêm `credit-failed` và hoàn tiền.
+Thêm một lỗ hổng *chức năng* (không phải dual-write) của phase 2: nếu tài khoản đích không tồn tại hoặc bị khoá, `CreditRequestedConsumer.cs:58-68` (phase 3) chỉ log lỗi và return: transfer ở lại `DEBITED`, tiền Alice đã mất mà không được hoàn. Phase 4 đã thêm `credit-failed` và hoàn tiền (bài 04).
 
 ## 3. Vì sao làm như vậy
 
@@ -311,8 +313,8 @@ Published TransferCompleted for transfer 01a28240-...
 **Bài 1 – Hai instance Account Service.** Chạy instance thứ hai trên cổng khác (`dotnet run --project src/AccountService --urls http://localhost:5012`). Quan sát log `partitions assigned` / `revoked` của cả hai instance và chạy lại lệnh `--describe --group account-service.transfer-requested`.
 - Gợi ý: chú ý instance đầu tiên được giao `[0, 1, 2]`, instance thứ hai vào thì chuyện gì xảy ra với số partition của instance đầu? Hãy bắn 10 transfer từ Alice và 10 từ Bob rồi xem instance nào log "Debited" cho tài khoản nào. Vì sao cùng một tài khoản luôn do cùng một instance trừ tiền? Tắt (Ctrl+C) một instance thì sao, và tắt bằng `kill -9` thì khác gì?
 
-**Bài 2 – Tự tay làm lỗi để xem retry.** Tạm thêm `throw new InvalidOperationException("boom");` vào đầu `TransferRequestedConsumer.HandleAsync`, chạy lại Account Service rồi gửi một transfer.
-- Gợi ý: đọc log để thấy `attempt 1, 2, 3...` và khoảng chờ 1s → 2s → 5s. Bỏ dòng `throw` đi (hot reload hoặc restart) và xem message có được xử lý tiếp không. Offset của nó đã được commit chưa (xem `LAG` trong `--describe`)? Trong lúc đang retry, gửi thêm một transfer thuộc partition khác: nó có bị chặn không? (Đọc `KafkaConsumerWorker.cs:237-239` rồi dự đoán trước khi thử.)
+**Bài 2 – Tự tay làm lỗi để xem retry.** Tạm thêm `throw new InvalidOperationException("boom");` vào đầu `TransferRequestedHandler.HandleAsync` (`src/AccountService/Consumers/TransferRequestedHandler.cs`), chạy lại Account Service rồi gửi một transfer.
+- Gợi ý: đọc log để thấy `attempt 1/3, 2/3` với khoảng chờ 1s → 2s, rồi message được chuyển sang `transfer.requested.retry` (từ phase 4 không còn retry vô hạn như phase 2/3; xem [bài 04](04-saga-compensation-retry-dlq.md)). Bỏ dòng `throw` đi (hot reload hoặc restart) và xem message có được xử lý tiếp không. Offset gốc đã được commit chưa (xem `LAG` trong `--describe`)? Trong lúc đang retry tại chỗ, gửi thêm một transfer thuộc partition khác: nó có bị chặn không? (Đọc `Task.Delay` trong `KafkaConsumerWorker.HandleFailureAsync` rồi dự đoán trước khi thử.)
 
 **Bài 3 – Tái hiện dual-write.** Bài này làm trên code phase 2: `git checkout a85aa0c` (hoặc `git worktree add ../tm-phase2 a85aa0c`), rồi trong `TransferRequestedConsumer.cs` chèn `await Task.Delay(15000, ct);` ngay trước `PublishAsync` đầu tiên (sau `tx.CommitAsync`). Trên code hiện tại hãy làm bài 1 của bài 03 thay thế. Gửi một transfer, và trong khoảng 15 giây đó, `kill -9` tiến trình Account Service. Khởi động lại.
 - Gợi ý: trước khi chạy hãy tự dự đoán: ledger của Alice có dòng `DEBIT` không? Số dư Alice? Trạng thái transfer sau 1 phút? Log Account Service khi khởi động lại in ra nhánh nào (đọc nhánh "trùng" ở code phase 2)? Sau đó đối chiếu với mục 2.7 điểm 2. Bonus: tắt hẳn Kafka (`docker stop tm-kafka`) rồi gọi `POST /api/transfers`, xem API trả gì và trạng thái transfer là gì; rồi bật lại Kafka (`docker start tm-kafka`) và hỏi: nếu timeout đó thực ra đã đẩy được message đi, điều gì sẽ xảy ra? (Comment trong `TransferEndpoints.cs` phase 2 gợi ý; trên code hiện tại API trả 202, xem bài 03 mục 4.1.)

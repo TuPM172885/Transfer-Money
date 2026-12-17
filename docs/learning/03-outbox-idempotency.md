@@ -2,12 +2,14 @@
 
 Bài này vá chính xác các lỗ hổng dual-write ở mục 2.7 của [bài 02](02-happy-path-saga.md). Nên đọc lại mục đó trước.
 
+> **Cập nhật sau phase 4:** các lớp đã đổi tên và tách ra. `TransferRequestedConsumer` → `TransferRequestedHandler`, `CreditRequestedConsumer` → `CreditRequestedHandler` (cùng thư mục `src/AccountService/Consumers/`, cùng triển khai `IKafkaHandler<TEvent>`). Vòng lặp consume nay nằm ở `KafkaWorkerBase<TEvent>`; `KafkaConsumerWorker<TEvent>` chỉ còn chính sách lỗi của topic gốc, cộng thêm `KafkaRetryWorker<TEvent>` cho topic `.retry` (xem [bài 04](04-saga-compensation-retry-dlq.md)). `GetRetryDelay` đã bị xoá (thay bằng `KafkaRetryOptions.GetInPlaceDelay`). **Mọi chỗ trỏ `TransferRequestedConsumer.cs:N`, `CreditRequestedConsumer.cs:N`, `KafkaConsumerWorker.cs:N` trong bài này là số dòng của code phase 3 (commit `df7918e`)**: xem bằng `git show df7918e:src/AccountService/Consumers/TransferRequestedConsumer.cs` hoặc `git show df7918e:src/Shared/Kafka/KafkaConsumerWorker.cs`. Tên lớp không kèm số dòng đã được sửa theo code hiện tại.
+
 ## 1. Đã làm gì
 
 - **Bảng `outbox_messages`** ở cả `transfer_db` và `account_db`. Code nghiệp vụ không còn gọi Kafka nữa: nó `INSERT` event vào bảng này **trong cùng transaction** với thay đổi nghiệp vụ (`IOutbox.Add`, `src/Shared/Outbox/IOutbox.cs`).
 - **`OutboxPublisher<TDbContext>`** (`src/Shared/Outbox/OutboxPublisher.cs`): một `BackgroundService` mỗi service, đọc các dòng chưa gửi, gửi lên Kafka, đánh dấu `sent_at`.
 - **Bảng `processed_messages` ("inbox")** ở cả hai DB và `IInbox.TryMarkProcessedAsync` (`src/Shared/Inbox/Inbox.cs:54-75`, tức `EfInbox`): mỗi consumer ghi `(event_id, consumer_group)` đầu tiên trong transaction; trùng thì bỏ qua.
-- Cả bốn điểm dual-write của phase 2 đã chuyển sang outbox + inbox: `POST /api/transfers` (`src/TransferService/Api/TransferEndpoints.cs:241-251`), `TransferRequestedConsumer`, `CreditRequestedConsumer` (`src/AccountService/Consumers/`), `TransferEventHandler` (`src/TransferService/Saga/TransferEventHandler.cs`).
+- Cả bốn điểm dual-write của phase 2 đã chuyển sang outbox + inbox: `POST /api/transfers` (`src/TransferService/Api/TransferEndpoints.cs:241-251`), `TransferRequestedHandler`, `CreditRequestedHandler` (`src/AccountService/Consumers/`), `TransferEventHandler` (`src/TransferService/Saga/TransferEventHandler.cs`).
 - API hết nhánh `503 "publish failed"`: Kafka tắt thì API vẫn trả `202`.
 
 Quyết định thiết kế đầy đủ (và các vấn đề còn mở) nằm ở `docs/adr/0003-outbox-and-idempotent-consumers.md`.
@@ -60,7 +62,7 @@ Từng chi tiết:
 
 Ta không có (và không cần) "exactly-once delivery". Có hai nguồn trùng thật: (a) consumer chết sau commit DB, trước commit offset, nên message được đọc lại; (b) relay gửi lại như mục 2.2. Cách xử lý: biến "xử lý một message" thành một **transaction DB duy nhất** có dòng inbox.
 
-Thứ tự bắt buộc trong `TransferRequestedConsumer.HandleAsync` (`TransferRequestedConsumer.cs`):
+Thứ tự bắt buộc trong `TransferRequestedHandler.HandleAsync` (code phase 3, `git show df7918e:src/AccountService/Consumers/TransferRequestedConsumer.cs`; nay là `TransferRequestedHandler.cs`):
 
 ```
 BEGIN                                                      (dòng 44)
@@ -71,7 +73,7 @@ BEGIN                                                      (dòng 44)
   4. ledger_entries + 5. outbox_messages (2 dòng)          (dòng 73-99)
   SaveChanges                                              (dòng 103)
 COMMIT  (một lần, tất cả cùng lúc)                         (dòng 117)
--- rồi KafkaConsumerWorker mới commit offset              (KafkaConsumerWorker.cs:224)
+-- rồi worker (KafkaConsumerWorker, phase 3) mới commit offset              (KafkaConsumerWorker.cs:224)
 ```
 
 - Dòng inbox và thay đổi nghiệp vụ **cùng commit hoặc cùng rollback**, nên "có trong inbox" luôn nghĩa là "đã áp dụng đầy đủ". Không bao giờ có trạng thái "đánh dấu rồi mà chưa làm".
@@ -236,7 +238,7 @@ Chú ý partial index `ix_outbox_messages_unsent ... WHERE sent_at IS NULL`: ind
 
 ## 5. Bài tập
 
-**Bài 1 – Tái hiện dual-write của bài 02, lần này không mất tiền.** Làm lại bài 3 của bài 02 trên code phase 3: chèn `await Task.Delay(15000, ct);` ngay trước `await tx.CommitAsync(ct)` ở cuối `TransferRequestedConsumer.HandleAsync`, gửi một transfer, `kill -9` Account Service trong lúc đợi, rồi khởi động lại.
+**Bài 1 – Tái hiện dual-write của bài 02, lần này không mất tiền.** Làm lại bài 3 của bài 02 trên code phase 3: chèn `await Task.Delay(15000, ct);` ngay trước `await tx.CommitAsync(ct)` ở cuối `TransferRequestedHandler.HandleAsync`, gửi một transfer, `kill -9` Account Service trong lúc đợi, rồi khởi động lại.
 - Gợi ý: hãy dự đoán trước: ledger của Alice có dòng `DEBIT` không? Có dòng nào trong `outbox_messages` / `processed_messages` của `account_db` không? Transfer ở trạng thái nào lúc chưa khởi động lại, và sau khi khởi động lại? Thử lại với `Task.Delay` đặt **ngay sau** `CommitAsync` và so sánh: tiền đã trừ, vậy event có mất không, và lần đọc lại message đi vào nhánh nào?
 
 **Bài 2 – Quan sát trùng do relay.** Làm cho relay "gửi được nhưng quên đánh dấu": tạm thêm `throw new InvalidOperationException("crash");` ngay sau vòng `foreach` trong `PublishBatchAsync`, trước `SaveChangesAsync` (dòng 162), chạy Transfer Service, gửi một transfer.
