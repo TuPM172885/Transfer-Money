@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Serilog;
+using TransferMoney.Shared.Contracts;
 using TransferMoney.Shared.Inbox;
 using TransferMoney.Shared.Kafka;
 using TransferMoney.Shared.Outbox;
@@ -9,8 +10,8 @@ using TransferMoney.TransferService.Consumers;
 using TransferMoney.TransferService.Data;
 using TransferMoney.TransferService.Saga;
 
-// Phase 3: REST API + saga state machine driven by Account Service events, with the transactional outbox
-// and an idempotent consumer (processed_messages). No Redis idempotency key yet (phase 5).
+// Phase 4: REST API + saga state machine driven by Account Service events, with the transactional outbox,
+// an idempotent consumer (processed_messages) and retry topics + DLQ (ADR 0004). No Redis idempotency key yet (phase 5).
 
 // Bootstrap logger: lets us log errors that happen before the host is built.
 Log.Logger = new LoggerConfiguration()
@@ -40,13 +41,15 @@ try
     builder.Services.AddOutbox<TransferDbContext>();
     builder.Services.AddInbox<TransferDbContext>();
 
-    // One consumer per Account Service result topic, each in its own group (ConsumerGroupNames.For).
+    // One consumer per Account Service result topic, each in its own group (ConsumerGroupNames.For), plus a retry
+    // consumer of <topic>.retry with the same handler (failures: in-place retries -> .retry rounds -> .dlq, ADR 0004).
     builder.Services.AddScoped<TransferEventHandler>();
-    builder.Services.AddKafkaConsumer<AccountDebitedConsumer>();
-    builder.Services.AddKafkaConsumer<AccountDebitFailedConsumer>();
-    builder.Services.AddKafkaConsumer<AccountCreditedConsumer>();
-    builder.Services.AddKafkaConsumer<AccountCreditFailedConsumer>();
-    builder.Services.AddKafkaConsumer<AccountRefundedConsumer>();
+    const string service = ConsumerGroups.Service;
+    builder.Services.AddKafkaConsumer<AccountDebited, AccountResultHandler<AccountDebited>>(service);
+    builder.Services.AddKafkaConsumer<AccountDebitFailed, AccountResultHandler<AccountDebitFailed>>(service);
+    builder.Services.AddKafkaConsumer<AccountCredited, AccountResultHandler<AccountCredited>>(service);
+    builder.Services.AddKafkaConsumer<AccountCreditFailed, AccountResultHandler<AccountCreditFailed>>(service);
+    builder.Services.AddKafkaConsumer<AccountRefunded, AccountResultHandler<AccountRefunded>>(service);
 
     var app = builder.Build();
 

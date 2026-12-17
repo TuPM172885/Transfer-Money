@@ -125,7 +125,7 @@ public class AccountConsumerBranchTests(StackFixture stack) : AccountFlowTestBas
     }
 
     [Fact]
-    public async Task Credit_to_a_locked_account_leaves_one_processed_row_and_no_credit()
+    public async Task Credit_to_a_locked_account_is_compensated_with_a_refund()
     {
         var from = await Stack.NewAccountAsync(100m);
         var evt = NewRequest(from, DemoAccounts.Dave, 25m); // Dave is LOCKED: the debit works, the credit cannot
@@ -135,26 +135,43 @@ public class AccountConsumerBranchTests(StackFixture stack) : AccountFlowTestBas
         var credit = Assert.Single(await OutboxRowsAsync(evt.CorrelationId, "CreditRequested"));
         await WaitProcessedAsync(credit.EventId, CreditGroup);
 
+        // Credit failed -> RefundRequested (outbox) -> refund consumer returns the money -> AccountRefunded.
+        await InfraFixture.PollAsync(() => Stack.BalanceAsync(from), b => b == 100m, what: "source refunded");
+        await InfraFixture.PollAsync(() => OutboxRowsAsync(evt.CorrelationId, "AccountRefunded"), r => r.Length >= 1, what: "AccountRefunded in outbox");
+
         Assert.Equal(1, await ProcessedAsync(credit.EventId));
-        Assert.Equal(75m, await Stack.BalanceAsync(from));
+        Assert.Equal(100m, await Stack.BalanceAsync(from));
         Assert.Equal(300m, await Stack.BalanceAsync(DemoAccounts.Dave));
         Assert.Equal(1, await LedgerAsync(evt.CorrelationId, "DEBIT"));
+        Assert.Equal(1, await LedgerAsync(evt.CorrelationId, "REFUND"));
         Assert.Equal(0, await LedgerAsync(evt.CorrelationId, "CREDIT"));
+        var creditFailed = Assert.Single(await OutboxRowsAsync(evt.CorrelationId, "AccountCreditFailed"));
+        Assert.Contains("ACCOUNT_NOT_ACTIVE", creditFailed.Payload);
+        var refundRequested = Assert.Single(await OutboxRowsAsync(evt.CorrelationId, "RefundRequested"));
+        Assert.Contains("ACCOUNT_NOT_ACTIVE", refundRequested.Payload);
+        var refunded = Assert.Single(await OutboxRowsAsync(evt.CorrelationId, "AccountRefunded"));
+        Assert.Contains("ACCOUNT_NOT_ACTIVE", refunded.Payload);
         Assert.Empty(await OutboxRowsAsync(evt.CorrelationId, "AccountCredited"));
+        Assert.Equal(1, await ProcessedAsync(refundRequested.EventId));
     }
 
     [Fact]
-    public async Task Invalid_credit_request_leaves_one_processed_row()
+    public async Task Invalid_credit_request_goes_to_the_dlq_and_leaves_no_inbox_row()
     {
         var from = await Stack.NewAccountAsync(0m);
         var to = await Stack.NewAccountAsync(5m);
         var evt = new CreditRequested { CorrelationId = Guid.NewGuid(), FromAccountId = from, ToAccountId = to, Amount = -10m };
 
         await Stack.ProduceAsync(Topics.CreditRequested, to.ToString("D"), EventSerializer.Serialize(evt), evt.EventType);
-        await WaitProcessedAsync(evt.EventId, CreditGroup);
 
-        Assert.Equal(1, await ProcessedAsync(evt.EventId));
+        // PoisonMessageException: straight to the DLQ (x-retry-count 0), the handler's transaction (inbox mark) is rolled back.
+        var dlq = Stack.ReadTopic(Topics.DlqOf(Topics.CreditRequested), m => m.Any(x => x.EventId == evt.EventId));
+        var copy = Assert.Single(dlq, m => m.EventId == evt.EventId);
+        Assert.Equal(to.ToString("D"), copy.Key);
+        Assert.Equal(0, await ProcessedAsync(evt.EventId));
+        Assert.Equal(0, await CountAsync("SELECT count(*) FROM processed_messages WHERE consumer_group = @g AND event_id = @e", ("g", CreditGroup), ("e", evt.EventId)));
         Assert.Equal(5m, await Stack.BalanceAsync(to));
         Assert.Equal(0, await LedgerAsync(evt.CorrelationId, "CREDIT"));
+        Assert.Empty(await OutboxRowsAsync(evt.CorrelationId, "AccountCreditFailed"));
     }
 }

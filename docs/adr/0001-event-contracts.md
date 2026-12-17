@@ -92,4 +92,4 @@ Quy tắc chung:
 
 ## Câu hỏi mở
 
-- Có cần retry/DLQ cho `account.credit-requested` và `account.refund-requested` không? Hiện chỉ có cho `transfer.requested` theo kế hoạch; nếu cần thì đặt theo cùng quy ước `<topic>.retry` / `<topic>.dlq`.
+- ~~Có cần retry/DLQ cho `account.credit-requested` và `account.refund-requested` không?~~ Đã quyết ở ADR 0004: **mọi** topic được consume đều có `<topic>.retry` và `<topic>.dlq`.

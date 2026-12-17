@@ -74,6 +74,18 @@ public sealed class KafkaEventPublisher : IEventPublisher, IRawKafkaProducer, ID
             eventType, result.Topic, result.Partition.Value, result.Offset.Value, key);
     }
 
+    /// <inheritdoc />
+    public async Task ProduceAsync(string topic, Message<string, byte[]> message, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(topic);
+        ArgumentNullException.ThrowIfNull(message);
+
+        var result = await _producer.ProduceAsync(topic, message, ct);
+
+        _logger.LogDebug("Produced copy to {Topic} [partition {Partition}] @ offset {Offset}, key={Key}",
+            result.Topic, result.Partition.Value, result.Offset.Value, message.Key);
+    }
+
     /// <summary>Flushes messages still in the producer's buffer, then releases the native client.</summary>
     public void Dispose()
     {
