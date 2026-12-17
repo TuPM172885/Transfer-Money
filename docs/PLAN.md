@@ -97,8 +97,8 @@ Mỗi topic domain chỉ chứa **một** loại event; topic retry/DLQ chứa b
 
 ## 6. Redis dùng vào việc gì
 
-- **Idempotency key** của API, TTL 24h.
-- **Cache số dư** khi đọc `GET /accounts/{id}` (cache-aside). Account Service tự xoá key cache của tài khoản ngay sau khi commit transaction thay đổi số dư (trừ, cộng, hoàn tiền). Không service nào khác ghi hay xoá cache này.
+- **Idempotency key** của API: `idem:transfer:{key}`, `SET NX` claim, TTL 24h cho cả `in-progress` và `completed`; thiếu header → 400, trùng → replay 202 (`Idempotent-Replayed: true`) / 409 / 422; Redis chết → 503 (fail closed). Chỉ là front guard best-effort, cột unique trong DB là vấn đề mở (ADR 0005).
+- **Cache số dư** khi đọc `GET /accounts/{id}` (cache-aside). Account Service tự xoá key cache của tài khoản ngay sau khi commit transaction thay đổi số dư (trừ, cộng, hoàn tiền). Không service nào khác ghi hay xoá cache này. TTL 60s, header `X-Cache`, cache không bao giờ dùng để quyết định tiền, lỗi Redis không làm hỏng request (ADR 0005).
 - (Tuỳ chọn) **Rate limit** số lần chuyển tiền trên mỗi tài khoản mỗi phút.
 
 ## 7. Tech stack
@@ -134,7 +134,9 @@ transfer-money/
 │   ├── TransferService/        # API + Outbox publisher + result consumer
 │   ├── AccountService/         # API đọc số dư + consumers
 │   └── NotificationService/    # Consumer + SignalR hub
-├── web/                        # React app
+├── web/                        # React app (Vite, SignalR client)
+├── tools/
+│   └── DlqReplay/              # Công cụ replay DLQ
 └── docs/
     ├── PLAN.md                 # File này
     ├── adr/                    # Architecture Decision Records
@@ -150,7 +152,7 @@ transfer-money/
 | **2. Happy path** (2–3 ngày) | Transfer API → Kafka → Account trừ/cộng tiền → cập nhật trạng thái (chưa outbox) | Event-driven flow, serialize event |
 | **3. Độ tin cậy** (2–3 ngày) | Bảng `outbox_messages` + `OutboxPublisher` (SKIP LOCKED, at-least-once) ở Transfer và Account Service; bỏ mọi publish trực tiếp và nhánh 503 của API; inbox `processed_messages` trong mọi consumer (insert trước, rồi nghiệp vụ, rồi outbox, commit DB rồi mới commit offset); giữ `EnableIdempotence=true`, `Acks=All`. Thiết kế: ADR 0003 | At-least-once, exactly-once "về mặt hiệu ứng", vì sao producer idempotent không thay được inbox |
 | **4. Saga & lỗi** (2 ngày) | Credit-failed → `AccountCreditFailed` + `RefundRequested`; `RefundRequestedConsumer` (ledger `REFUND`, `AccountRefunded`); `KafkaConsumerWorker`: retry tại chỗ 3 lần → `<topic>.retry` (5 s / 30 s / 2 phút, pause partition chờ `x-retry-not-before`) → `<topic>.dlq`; poison thẳng DLQ; retry consumer cho mọi topic được consume; công cụ replay DLQ. Thiết kế: ADR 0004 | Compensation, poison message, retry topic vs retry chặn, đánh đổi thứ tự |
-| **5. Redis + FE** (2 ngày) | Idempotency key, cache số dư, SignalR, UI React | Tích hợp end-to-end |
+| **5. Redis + FE** (2 ngày) | Idempotency key (Redis, fail closed), cache số dư (evict sau commit), Notification Service + SignalR (`AutoOffsetReset.Latest`, không inbox), UI React (không hạ cấp trạng thái). Thiết kế: ADR 0005 | Tích hợp end-to-end |
 | **6. Thí nghiệm** (tuỳ ý) | Xem mục 10 | Hiểu sâu cách Kafka vận hành |
 
 ## 10. Các thí nghiệm nên làm
