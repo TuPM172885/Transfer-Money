@@ -17,6 +17,18 @@
     <PackageVersion Include="Microsoft.Extensions.Configuration.Json" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.Options.ConfigurationExtensions" Version="10.0.16" />
 
+    <!-- BackgroundService / IHostedService for the shared Kafka consumer worker. -->
+    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.16" />
+
+    <!-- Persistence: EF Core 10 + PostgreSQL (snake_case names). -->
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.16" />
+    <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
+    <!-- Test projects reference the services, whose Design package (PrivateAssets=all) brings EF 10.0.16 into bin/;
+         pin the same version there so MSB3277 version conflicts do not appear. -->
+    <PackageVersion Include="Microsoft.EntityFrameworkCore" Version="10.0.16" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.16" />
+    <PackageVersion Include="EFCore.NamingConventions" Version="10.0.1" />
+
     <!-- Logging. Serilog 10.x matches Microsoft.Extensions 10.x. -->
     <PackageVersion Include="Serilog.AspNetCore" Version="10.0.0" />
 
@@ -25,6 +37,8 @@
     <PackageVersion Include="xunit" Version="2.9.3" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
     <PackageVersion Include="Testcontainers.Kafka" Version="4.17.0" />
+    <PackageVersion Include="Testcontainers.PostgreSql" Version="4.17.0" />
+    <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.16" />
   </ItemGroup>
 
 </Project>

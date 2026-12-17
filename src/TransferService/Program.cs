@@ -1,8 +1,14 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Serilog;
 using TransferMoney.Shared.Kafka;
+using TransferMoney.TransferService.Api;
+using TransferMoney.TransferService.Consumers;
+using TransferMoney.TransferService.Data;
+using TransferMoney.TransferService.Saga;
 
-// Phase 1 skeleton: config, logging and a health endpoint only. Business logic comes in phase 2+.
+// Phase 2 (happy path): REST API + saga state machine driven by Account Service events.
+// No outbox / processed_messages yet (phase 3), no Redis idempotency key yet (phase 5).
 
 // Bootstrap logger: lets us log errors that happen before the host is built.
 Log.Logger = new LoggerConfiguration()
@@ -21,19 +27,41 @@ try
         .Enrich.WithProperty("Service", "TransferService")
         .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] [{Service}] {Message:lj}{NewLine}{Exception}"));
 
+    builder.Services.AddDbContext<TransferDbContext>(options => options
+        .UseNpgsql(builder.Configuration.GetConnectionString("Postgres"))
+        .UseSnakeCaseNamingConvention());
+
     builder.Services.AddKafkaOptions(builder.Configuration);
+    builder.Services.AddKafkaPublisher();
+
+    // One consumer per Account Service result topic, all in group "transfer-service".
+    builder.Services.AddScoped<TransferEventHandler>();
+    builder.Services.AddKafkaConsumer<AccountDebitedConsumer>();
+    builder.Services.AddKafkaConsumer<AccountDebitFailedConsumer>();
+    builder.Services.AddKafkaConsumer<AccountCreditedConsumer>();
+    builder.Services.AddKafkaConsumer<AccountCreditFailedConsumer>();
+    builder.Services.AddKafkaConsumer<AccountRefundedConsumer>();
 
     var app = builder.Build();
+
+    // Local dev convenience: create transfer_db and apply pending migrations at startup.
+    // In production you would run migrations as a separate deployment step instead.
+    // Runs before app.Run(), i.e. before the consumers start, so they never see a missing table.
+    await using (var scope = app.Services.CreateAsyncScope())
+    {
+        await scope.ServiceProvider.GetRequiredService<TransferDbContext>().Database.MigrateAsync();
+    }
 
     app.UseSerilogRequestLogging();
 
     app.MapGet("/health", () => Results.Ok(new { status = "OK", service = "TransferService" }));
+    app.MapTransferEndpoints();
 
     var kafka = app.Services.GetRequiredService<IOptions<KafkaOptions>>().Value;
-    app.Logger.LogInformation("Kafka: {BootstrapServers}, clientId={ClientId}, groupId={GroupId}",
-        kafka.BootstrapServers, kafka.ClientId, kafka.GroupId);
+    // No single group id: each consumer has its own group (ConsumerGroupNames.For), logged when it starts.
+    app.Logger.LogInformation("Kafka: {BootstrapServers}, clientId={ClientId}", kafka.BootstrapServers, kafka.ClientId);
 
-    app.Run();
+    await app.RunAsync();
     return 0;
 }
 // HostAbortedException is thrown on purpose when EF Core tooling (dotnet ef) builds the host
