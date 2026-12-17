@@ -17,10 +17,28 @@ public class TopicsTests
         ["account.refunded"] = 3,
         ["transfer.completed"] = 3,
         ["transfer.failed"] = 3,
-        ["transfer.requested.retry"] = 1,
-        ["transfer.requested.dlq"] = 1,
         ["demo.hello"] = 3,
     };
+
+    // ADR 0004 section 2: every consumed topic <t> has <t>.retry and <t>.dlq with 1 partition.
+    private static readonly string[] Consumed =
+    [
+        "transfer.requested", "account.credit-requested", "account.refund-requested", "account.debited",
+        "account.debit-failed", "account.credited", "account.credit-failed", "account.refunded",
+        "transfer.completed", "transfer.failed",
+    ];
+
+    private static Dictionary<string, int> ExpectedWithRetryAndDlq()
+    {
+        var all = new Dictionary<string, int>(Expected);
+        foreach (var t in Consumed)
+        {
+            all[t + ".retry"] = 1;
+            all[t + ".dlq"] = 1;
+        }
+
+        return all;
+    }
 
     [Fact]
     public void Topic_names_are_unique_and_non_empty()
@@ -47,7 +65,7 @@ public class TopicsTests
     [Fact]
     public void Partition_counts_match_PLAN()
     {
-        Assert.Equal(Expected.OrderBy(k => k.Key), Topics.All.ToDictionary(t => t.Name, t => t.Partitions).OrderBy(k => k.Key));
+        Assert.Equal(ExpectedWithRetryAndDlq().OrderBy(k => k.Key), Topics.All.ToDictionary(t => t.Name, t => t.Partitions).OrderBy(k => k.Key));
     }
 
     [Fact]
@@ -69,5 +87,31 @@ public class TopicsTests
     {
         Assert.All(Topics.All.Where(t => t.Name.EndsWith(".retry") || t.Name.EndsWith(".dlq")),
             t => Assert.Equal(1, t.Partitions));
+    }
+
+    [Fact]
+    public void RetryOf_and_DlqOf_append_the_suffix_for_every_WithRetryAndDlq_topic()
+    {
+        Assert.Equal(Consumed.Order(), Topics.WithRetryAndDlq.Order());
+        var known = Topics.All.Select(t => t.Name).ToHashSet();
+        Assert.All(Topics.WithRetryAndDlq, t =>
+        {
+            Assert.Equal(t + ".retry", Topics.RetryOf(t));
+            Assert.Equal(t + ".dlq", Topics.DlqOf(t));
+            Assert.Contains(Topics.RetryOf(t), known);
+            Assert.Contains(Topics.DlqOf(t), known);
+        });
+    }
+
+    [Theory]
+    [InlineData("demo.hello")]
+    [InlineData("transfer.requested.retry")]
+    [InlineData("transfer.requested.dlq")]
+    [InlineData("unknown.topic")]
+    [InlineData("")]
+    public void RetryOf_and_DlqOf_throw_for_topics_without_retry_and_dlq(string topic)
+    {
+        Assert.Throws<ArgumentException>(() => Topics.RetryOf(topic));
+        Assert.Throws<ArgumentException>(() => Topics.DlqOf(topic));
     }
 }
