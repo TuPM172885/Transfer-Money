@@ -29,4 +29,9 @@ public sealed class KafkaOptions
     /// Not needed by producer-only apps.
     /// </summary>
     public string? GroupId { get; set; }
+
+    /// <summary>
+    /// Retry / dead-letter policy of the consumer workers (section <c>Kafka:Retry</c>, ADR 0004).
+    /// </summary>
+    public KafkaRetryOptions Retry { get; set; } = new();
 }

@@ -12,13 +12,13 @@ namespace TransferMoney.Shared.Kafka;
 /// <para>Register as a singleton (<see cref="KafkaServiceCollectionExtensions.AddKafkaPublisher"/>): a producer
 /// is thread-safe and expensive to create (connections, buffers, the idempotence producer id),
 /// so the whole service shares one.</para>
-/// <para><b>Phase 2 limitation — the "dual write" problem.</b> Callers publish right after committing their
-/// DB transaction. Those are two separate writes: if the process crashes (or Kafka is down) between the
-/// commit and the publish, the DB says "PENDING" but the event is never sent and the saga is stuck.
-/// Phase 3 fixes this with the transactional outbox: the event is written to <c>outbox_messages</c> in the
-/// same DB transaction, and a background publisher sends it later (and retries until it succeeds).</para>
+/// <para><b>Do not call this right after a DB commit.</b> "Commit, then publish" is the dual-write problem:
+/// if the process crashes (or Kafka is down) between the two, the DB has changed but the event is never sent.
+/// Business code writes events to the transactional outbox instead (<c>IOutbox</c>, same DB transaction as the
+/// business change); <c>OutboxPublisher</c> sends them later through <see cref="IRawKafkaProducer"/> and retries
+/// until the broker has acknowledged them.</para>
 /// </remarks>
-public sealed class KafkaEventPublisher : IEventPublisher, IDisposable
+public sealed class KafkaEventPublisher : IEventPublisher, IRawKafkaProducer, IDisposable
 {
     private static readonly TimeSpan FlushTimeout = TimeSpan.FromSeconds(10);
 
@@ -41,29 +41,49 @@ public sealed class KafkaEventPublisher : IEventPublisher, IDisposable
     }
 
     /// <inheritdoc />
-    public async Task PublishAsync(IntegrationEvent evt, string key, CancellationToken ct = default)
+    public Task PublishAsync(IntegrationEvent evt, string key, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(evt);
-        ArgumentException.ThrowIfNullOrEmpty(key);
+        return ProduceAsync(EventTypes.TopicOf(evt), key, EventSerializer.Serialize(evt), evt.EventType, ct);
+    }
 
-        var topic = EventTypes.TopicOf(evt);
+    /// <inheritdoc />
+    public async Task ProduceAsync(string topic, string key, byte[] value, string eventType, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(topic);
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        ArgumentNullException.ThrowIfNull(value);
+        ArgumentException.ThrowIfNullOrEmpty(eventType);
+
         var message = new Message<string, byte[]>
         {
             Key = key,
-            Value = EventSerializer.Serialize(evt),
+            Value = value,
             // Header duplicates the payload's eventType so a consumer (or a human in Kafka UI)
             // can see what the message is without parsing the JSON.
-            Headers = new Headers { { MessageHeaders.EventType, System.Text.Encoding.UTF8.GetBytes(evt.EventType) } },
+            Headers = new Headers { { MessageHeaders.EventType, System.Text.Encoding.UTF8.GetBytes(eventType) } },
         };
 
         // ProduceAsync completes when the broker has acknowledged the write (Acks=All), so after this
-        // line the event is durably stored in Kafka. Produce() (fire-and-forget + callback) is faster,
-        // but then the caller would not know whether the event was really sent.
+        // line the message is durably stored in Kafka. Produce() (fire-and-forget + callback) is faster,
+        // but then the caller would not know whether the message was really sent.
         var result = await _producer.ProduceAsync(topic, message, ct);
 
         _logger.LogDebug(
-            "Published {EventType} {EventId} to {Topic} [partition {Partition}] @ offset {Offset}, key={Key}",
-            evt.EventType, evt.EventId, result.Topic, result.Partition.Value, result.Offset.Value, key);
+            "Produced {EventType} to {Topic} [partition {Partition}] @ offset {Offset}, key={Key}",
+            eventType, result.Topic, result.Partition.Value, result.Offset.Value, key);
+    }
+
+    /// <inheritdoc />
+    public async Task ProduceAsync(string topic, Message<string, byte[]> message, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(topic);
+        ArgumentNullException.ThrowIfNull(message);
+
+        var result = await _producer.ProduceAsync(topic, message, ct);
+
+        _logger.LogDebug("Produced copy to {Topic} [partition {Partition}] @ offset {Offset}, key={Key}",
+            result.Topic, result.Partition.Value, result.Offset.Value, message.Key);
     }
 
     /// <summary>Flushes messages still in the producer's buffer, then releases the native client.</summary>
@@ -76,7 +96,7 @@ public sealed class KafkaEventPublisher : IEventPublisher, IDisposable
 
         _disposed = true;
 
-        // Normally nothing is pending because PublishAsync awaits every delivery, but a call that was
+        // Normally nothing is pending because every call awaits its delivery, but a call that was
         // cancelled may have left a message in the buffer. Give it a short chance to go out.
         _producer.Flush(FlushTimeout);
         _producer.Dispose();
