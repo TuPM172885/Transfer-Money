@@ -45,6 +45,7 @@ public sealed class RetryDlqFixture : InfraFixture
         _transferFactory = new WebApplicationFactory<CreateTransferRequest>().WithWebHostBuilder(b =>
         {
             b.UseSetting("ConnectionStrings:Postgres", TransferCs);
+            b.UseSetting("ConnectionStrings:Redis", RedisConnectionString);
             ApplyKafka(b);
         });
         Transfers = _transferFactory.CreateClient();
@@ -58,6 +59,7 @@ public sealed class RetryDlqFixture : InfraFixture
         _accountFactory = new WebApplicationFactory<AccountResponse>().WithWebHostBuilder(b =>
         {
             b.UseSetting("ConnectionStrings:Postgres", AccountCs);
+            b.UseSetting("ConnectionStrings:Redis", RedisConnectionString);
             ApplyKafka(b);
             if (failCreditForAccountId is { } id)
             {
@@ -110,7 +112,7 @@ public sealed class RetryDlqFixture : InfraFixture
 
     public async Task<Guid> PostTransferAsync(Guid from, Guid to, decimal amount)
     {
-        var response = await Transfers.PostAsJsonAsync("/api/transfers", new { fromAccountId = from, toAccountId = to, amount });
+        var response = await Transfers.PostTransferAsync(new { fromAccountId = from, toAccountId = to, amount });
         Assert.True(response.IsSuccessStatusCode, await response.Content.ReadAsStringAsync());
         return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("transferId").GetGuid();
     }

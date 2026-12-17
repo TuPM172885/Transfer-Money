@@ -129,7 +129,7 @@ public class EndToEndTests(StackFixture stack)
     [InlineData(10.123)]
     public async Task Invalid_amount_is_rejected_with_400_and_no_transfer_is_created(double amount)
     {
-        var response = await stack.Transfers.PostAsJsonAsync("/api/transfers",
+        var response = await stack.Transfers.PostTransferAsync(
             new { fromAccountId = DemoAccounts.Alice, toAccountId = DemoAccounts.Bob, amount = (decimal)amount });
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
@@ -137,7 +137,7 @@ public class EndToEndTests(StackFixture stack)
     [Fact]
     public async Task Same_source_and_destination_is_rejected_with_400()
     {
-        var response = await stack.Transfers.PostAsJsonAsync("/api/transfers",
+        var response = await stack.Transfers.PostTransferAsync(
             new { fromAccountId = DemoAccounts.Alice, toAccountId = DemoAccounts.Alice, amount = 1m });
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }

@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Serilog;
 using TransferMoney.AccountService.Api;
+using TransferMoney.AccountService.Caching;
 using TransferMoney.AccountService.Consumers;
 using TransferMoney.AccountService.Data;
 using TransferMoney.AccountService.Experiments;
@@ -12,7 +13,7 @@ using TransferMoney.Shared.Outbox;
 
 // Phase 4: account API + the saga consumers (debit, credit, refund) with the transactional outbox, an idempotent
 // consumer (processed_messages), compensation (credit failed -> refund) and retry topics + DLQ (ADR 0004).
-// No Redis cache yet (phase 5).
+// Phase 5: Redis cache-aside for GET /api/accounts/{id}, evicted by the handlers after each balance commit.
 
 // Bootstrap logger: lets us log errors that happen before the host is built.
 Log.Logger = new LoggerConfiguration()
@@ -36,6 +37,9 @@ try
         .UseSnakeCaseNamingConvention()
         // Wakes the outbox publisher right after a transaction with outbox rows commits.
         .AddInterceptors(services.GetRequiredService<OutboxSignalInterceptor>()));
+
+    // Redis balance cache (AccountCache). Optional at runtime: Redis down = reads go to Postgres.
+    builder.Services.AddAccountCache(builder.Configuration);
 
     builder.Services.AddKafkaOptions(builder.Configuration);
     // Events are written to outbox_messages in the handler's transaction; OutboxPublisher sends them.

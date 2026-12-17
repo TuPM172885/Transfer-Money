@@ -1,3 +1,4 @@
+using Confluent.Kafka;
 using System.Collections.Concurrent;
 using System.Text;
 using Microsoft.Extensions.Configuration;
@@ -258,5 +259,43 @@ public class RetryPolicyTests(RetryDlqFixture infra)
         await Task.Delay(RetryDlqFixture.RetryDelay * 2);
         Assert.Single(probe.For(evt.EventId)); // success: committed, not handled again, no DLQ
         await host.StopAsync();
+    }
+    [Fact]
+    public async Task Retry_worker_skips_and_commits_a_copy_that_belongs_to_another_consumer_group()
+    {
+        var service = "probe-" + Guid.NewGuid().ToString("N")[..8];
+        var (host, probe, group) = await StartHostAsync<TransferCompleted>(service);
+        using var _h = host;
+        var retryTopic = Topics.RetryOf(Topics.TransferCompleted);
+        var retryGroup = ConsumerGroupNames.For(service, retryTopic);
+
+        var foreign = NewCompleted();
+        var mine = NewCompleted();
+        var headers = (string owner) => new Dictionary<string, string>
+        {
+            [MessageHeaders.EventType] = "TransferCompleted",
+            [MessageHeaders.ConsumerGroup] = owner,
+            [MessageHeaders.RetryCount] = "1",
+        };
+        // The copy of ANOTHER group (e.g. notification-service) lands in the shared .retry topic first, ours right behind it.
+        await infra.ProduceRawAsync(retryTopic, foreign.FromAccountId.ToString("D"), EventSerializer.Serialize(foreign), headers("other-service.transfer-completed"));
+        await infra.ProduceRawAsync(retryTopic, mine.FromAccountId.ToString("D"), EventSerializer.Serialize(mine), headers(group));
+
+        await WaitAsync(() => probe.For(mine.EventId).Count == 1, "retry worker handled its own copy");
+        Assert.Empty(probe.For(foreign.EventId)); // the handler never saw the other group's copy
+        await Task.Delay(RetryDlqFixture.RetryDelay * 2);
+        Assert.Empty(probe.For(foreign.EventId));
+        Assert.Single(probe.For(mine.EventId));
+        // Skipped means committed, not left behind: no DLQ copy and the group's committed offsets cover both messages.
+        Assert.DoesNotContain(infra.ReadRaw(Topics.DlqOf(Topics.TransferCompleted), timeout: TimeSpan.FromSeconds(2)),
+            m => m.Key == foreign.FromAccountId.ToString("D"));
+        await host.StopAsync();
+
+        using var reader = new ConsumerBuilder<string, byte[]>(new ConsumerConfig { BootstrapServers = infra.Bootstrap, GroupId = retryGroup }).Build();
+        var partitions = infra.ReadRaw(retryTopic, m => m.Count(x => x.Key == foreign.FromAccountId.ToString("D") || x.Key == mine.FromAccountId.ToString("D")) == 2);
+        var foreignMsg = Assert.Single(partitions, m => m.Key == foreign.FromAccountId.ToString("D"));
+        var committed = reader.Committed([new TopicPartition(retryTopic, foreignMsg.Partition)], TimeSpan.FromSeconds(10)).Single();
+        Assert.True(committed.Offset.Value > foreignMsg.Offset,
+            $"committed {committed.Offset.Value} must be past the foreign copy at {foreignMsg.Offset}");
     }
 }

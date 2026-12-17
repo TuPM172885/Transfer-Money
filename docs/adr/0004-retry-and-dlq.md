@@ -125,3 +125,7 @@ Một đánh đổi nữa: **head-of-line trong retry topic**. Mỗi retry topic
 1. **Ngưỡng và delay có nên cấu hình được không?** Hiện là hằng số (3 lần tại chỗ; 5 s / 30 s / 2 phút; 3 vòng). Đề xuất: để `virtual`/options trong worker để thí nghiệm có thể rút ngắn (ví dụ 1 s / 2 s / 3 s).
 2. **Phân loại lỗi tạm thời vs vĩnh viễn.** Ngoài poison, mọi exception đều đi đường retry. Lỗi chắc chắn tạm thời (DB rớt kéo dài vài phút) sẽ đốt hết 3 vòng và vào DLQ dù message không có vấn đề; khi đó replay sau khi DB lên lại là cách xử lý. Có thể sau này cho lỗi hạ tầng retry tại chỗ lâu hơn.
 3. **Outbox head-of-line** (ADR 0003 vấn đề mở 2) vẫn chưa xử lý: DLQ ở đây là cho phía consume, không phải cho dòng outbox gửi không được.
+
+### Bổ sung: retry topic dùng chung giữa nhiều consumer group
+
+Retry/DLQ topic đặt theo topic **gốc** (`<t>.retry`), nhưng nhiều service cùng consume một topic gốc (ví dụ `account.debited`: transfer-service và notification-service). Vì vậy worker retry của mỗi group đọc **mọi** copy trong `<t>.retry`, kể cả copy do group khác tạo ra. Quy tắc: worker so `x-consumer-group` với group chính của mình; khác thì commit và bỏ qua (log Debug), để worker của chủ sở hữu xử lý; thiếu header thì coi là của mình và log Warning. Cách thay thế: retry topic riêng cho từng group (`<group>.<t>.retry`), không cần lọc nhưng nhân số topic. Với replay DLQ: message được produce lại lên topic gốc nên **mọi** group nhận lại; chấp nhận được vì mỗi group có inbox riêng, group đã xử lý xong sẽ bỏ qua bản trùng.

@@ -110,16 +110,48 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
         {
             consumer.Resume(partitions);
         }
+        catch (KafkaException ex) when (IsNotPausedOrUnknown(ex))
+        {
+            // Expected on a fresh assignment: the partition is not known/paused yet, so there is nothing to resume.
+            Logger.LogDebug("Nothing to resume for {Partitions}: {Reason}", string.Join(", ", partitions), ex.Error.Reason);
+        }
         catch (KafkaException ex)
         {
-            Logger.LogWarning("Could not resume {Partitions}: {Reason}", string.Join(", ", partitions), ex.Error.Reason);
+            Logger.LogWarning("Could not resume {Partitions}: {Reason}", string.Join(", ", partitions),
+                ex is TopicPartitionException tpe ? string.Join("; ", tpe.Results.Select(r => $"{r.TopicPartition}: {r.Error.Code} {r.Error.Reason}")) : ex.Error.Reason);
         }
     }
+
+    private static bool IsNotPausedOrUnknown(KafkaException ex) =>
+        ex is TopicPartitionException tpe && tpe.Results.Count > 0
+            // Resume reports per-partition errors; the top-level reason is a generic "An error occurred ...".
+            ? tpe.Results.All(r => !r.Error.IsError || IsNotPausedOrUnknown(r.Error))
+            : IsNotPausedOrUnknown(ex.Error);
+
+    private static bool IsNotPausedOrUnknown(Error error) =>
+        error.Code is ErrorCode.Local_UnknownPartition or ErrorCode.Local_State or ErrorCode.Local_InvalidArg
+        || error.Reason.Contains("not paused", StringComparison.OrdinalIgnoreCase)
+        || error.Reason.Contains("unknown", StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc />
     protected override async Task ProcessAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> result, CancellationToken ct)
     {
-        // 1. Not due yet: park the partition instead of sleeping. A missing/unparsable header means "process now".
+        // 1. Owner filter FIRST, before the not-before wait: a foreign copy must never pause our partition.
+        // Kafka lesson: <topic>.retry is shared by every consumer group that consumes <topic> (e.g. account.debited is
+        // read by transfer-service and notification-service). Each group's retry worker therefore sees EVERY copy,
+        // including copies produced by another group's failures. Filter by owner (x-consumer-group): skip and commit
+        // what is not ours; the owner's own retry worker reads it with its own group. Alternative design: one retry
+        // topic per group (<group>.<topic>.retry), which needs no filtering but multiplies topics.
+        var ownerGroup = ReadStringHeader(result, MessageHeaders.ConsumerGroup);
+        if (ownerGroup is not null && ownerGroup != Registration.MainGroupId)
+        {
+            Logger.LogDebug("Copy at {TopicPartitionOffset} belongs to another consumer group ({Owner}); skipping",
+                result.TopicPartitionOffset, ownerGroup);
+            Commit(consumer, result);
+            return;
+        }
+
+        // 2. Not due yet: park the partition instead of sleeping. A missing/unparsable header means "process now".
         if (ReadLongHeader(result, MessageHeaders.RetryNotBefore) is { } notBeforeMs)
         {
             var notBefore = DateTimeOffset.FromUnixTimeMilliseconds(notBeforeMs);
@@ -130,9 +162,15 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
             }
         }
 
+        if (ownerGroup is null)
+        {
+            Logger.LogWarning("Copy at {TopicPartitionOffset} has no {Header} header; treating it as ours ({Group})",
+                result.TopicPartitionOffset, MessageHeaders.ConsumerGroup, Registration.MainGroupId);
+        }
+
         var round = (int)Math.Clamp(ReadLongHeader(result, MessageHeaders.RetryCount) ?? 1, 1, int.MaxValue);
         // The main consumer's group: the inbox must see the same name as on the original topic.
-        var inboxGroup = ReadStringHeader(result, MessageHeaders.ConsumerGroup) ?? Registration.MainGroupId;
+        var inboxGroup = Registration.MainGroupId;
 
         TEvent evt;
         try
@@ -146,7 +184,7 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
             return;
         }
 
-        // 2. Due: run the handler exactly once.
+        // 3. Due: run the handler exactly once.
         try
         {
             await InvokeHandlerAsync(evt, result, inboxGroup, round, ct);
@@ -182,7 +220,7 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
             return;
         }
 
-        // 3. Success.
+        // 4. Success.
         Logger.LogInformation("{EventType} {EventId} succeeded in retry round {Round}", evt.EventType, evt.EventId, round);
         Commit(consumer, result);
     }

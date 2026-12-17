@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using TransferMoney.AccountService.Caching;
 using TransferMoney.AccountService.Data;
 using TransferMoney.AccountService.Experiments;
 using TransferMoney.Shared.Contracts;
@@ -20,6 +21,7 @@ public sealed class CreditRequestedHandler(
     AccountDbContext db,
     IInbox inbox,
     IOutbox outbox,
+    AccountCache cache,
     IOptions<ExperimentOptions> experiments,
     ILogger<CreditRequestedHandler> logger) : IKafkaHandler<CreditRequested>
 {
@@ -92,6 +94,10 @@ public sealed class CreditRequestedHandler(
         }
 
         await tx.CommitAsync(ct);
+
+        // Balance changed: evict the cached GET /api/accounts/{id} AFTER the commit (why after: see AccountCache).
+        // Never throws, so a Redis problem cannot roll back or retry a debit/credit that is already committed.
+        await cache.EvictAsync(evt.ToAccountId);
 
         logger.LogInformation("Credited {Amount} to {AccountId} for transfer {TransferId}", evt.Amount, evt.ToAccountId, transferId);
     }

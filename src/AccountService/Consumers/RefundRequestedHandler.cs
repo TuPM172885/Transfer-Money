@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using TransferMoney.AccountService.Caching;
 using TransferMoney.AccountService.Data;
 using TransferMoney.Shared.Contracts;
 using TransferMoney.Shared.Inbox;
@@ -18,6 +19,7 @@ public sealed class RefundRequestedHandler(
     AccountDbContext db,
     IInbox inbox,
     IOutbox outbox,
+    AccountCache cache,
     ILogger<RefundRequestedHandler> logger) : IKafkaHandler<RefundRequested>
 {
     public async Task HandleAsync(RefundRequested evt, KafkaMessageContext context, CancellationToken ct)
@@ -81,8 +83,12 @@ public sealed class RefundRequestedHandler(
             return;
         }
 
-        // 5. Commit. (Phase 5: evict the balance cache of evt.AccountId here, after the commit.)
+        // 5. Commit.
         await tx.CommitAsync(ct);
+
+        // Balance changed: evict the cached GET /api/accounts/{id} AFTER the commit (why after: see AccountCache).
+        // Never throws, so a Redis problem cannot roll back or retry a debit/credit that is already committed.
+        await cache.EvictAsync(evt.AccountId);
 
         logger.LogInformation("Refunded {Amount} to {AccountId} for transfer {TransferId} ({Reason})",
             evt.Amount, evt.AccountId, transferId, evt.Reason);
