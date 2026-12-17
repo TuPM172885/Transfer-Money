@@ -13,13 +13,17 @@
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="Testcontainers.PostgreSql" />
     <PackageReference Include="Testcontainers.Kafka" />
+    <PackageReference Include="Testcontainers.Redis" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+    <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" />
+    <PackageReference Include="StackExchange.Redis" />
   </ItemGroup>
 
   <ItemGroup>
     <Using Include="Xunit" />
     <ProjectReference Include="..\..\src\TransferService\TransferService.csproj" />
     <ProjectReference Include="..\..\src\AccountService\AccountService.csproj" />
+    <ProjectReference Include="..\..\src\NotificationService\NotificationService.csproj" />
   </ItemGroup>
 
 </Project>

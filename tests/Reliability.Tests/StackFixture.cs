@@ -36,11 +36,13 @@ public sealed class StackFixture : InfraFixture
         {
             b.UseSetting("ConnectionStrings:Postgres", accountCs);
             b.UseSetting("Kafka:BootstrapServers", bootstrap);
+            b.UseSetting("ConnectionStrings:Redis", RedisConnectionString);
         });
         _transferFactory = new WebApplicationFactory<CreateTransferRequest>().WithWebHostBuilder(b =>
         {
             b.UseSetting("ConnectionStrings:Postgres", transferCs);
             b.UseSetting("Kafka:BootstrapServers", bootstrap);
+            b.UseSetting("ConnectionStrings:Redis", RedisConnectionString);
         });
 
         // CreateClient starts the host: migrations, seed, Kafka consumers, outbox publisher.
@@ -91,7 +93,7 @@ public sealed class StackFixture : InfraFixture
     }
 
     public async Task<HttpResponseMessage> PostTransferAsync(Guid from, Guid to, decimal amount) =>
-        await Transfers.PostAsJsonAsync("/api/transfers", new { fromAccountId = from, toAccountId = to, amount });
+        await Transfers.PostTransferAsync(new { fromAccountId = from, toAccountId = to, amount });
 
     public async Task<JsonElement> GetTransferAsync(Guid id) => await Transfers.GetFromJsonAsync<JsonElement>($"/api/transfers/{id}");
 

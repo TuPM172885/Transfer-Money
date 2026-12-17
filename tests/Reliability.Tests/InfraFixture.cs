@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Testcontainers.Kafka;
 using Testcontainers.PostgreSql;
+using Testcontainers.Redis;
 using TransferMoney.AccountService.Data;
 using TransferMoney.Shared.Contracts;
 
@@ -27,11 +28,15 @@ public class InfraFixture : IAsyncLifetime
         .WithCommand("-c", "max_connections=500")
         .Build();
 
+    protected readonly RedisContainer Redis = new RedisBuilder("redis:7-alpine").Build();
+
+    public string RedisConnectionString => Redis.GetConnectionString();
+
     public string Bootstrap => Kafka.GetBootstrapAddress();
 
     public virtual async Task InitializeAsync()
     {
-        await Task.WhenAll(Kafka.StartAsync(), Postgres.StartAsync());
+        await Task.WhenAll(Kafka.StartAsync(), Postgres.StartAsync(), Redis.StartAsync());
         await CreateTopicsAsync(Topics.All.Select(t => (t.Name, t.Partitions)));
     }
 
@@ -39,6 +44,7 @@ public class InfraFixture : IAsyncLifetime
     {
         await Kafka.DisposeAsync();
         await Postgres.DisposeAsync();
+        await Redis.DisposeAsync();
     }
 
     public string ConnectionString(string database) =>
@@ -162,5 +168,20 @@ public class InfraFixture : IAsyncLifetime
         }
 
         return Convert.ToInt64(await cmd.ExecuteScalarAsync());
+    }
+}
+
+public static class TransferHttpExtensions
+{
+    /// <summary>POST /api/transfers with a fresh Idempotency-Key (or <paramref name="key"/>; null = header omitted when <paramref name="omitKey"/>).</summary>
+    public static Task<HttpResponseMessage> PostTransferAsync(this HttpClient client, object body, string? key = null, bool omitKey = false)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/api/transfers") { Content = System.Net.Http.Json.JsonContent.Create(body) };
+        if (!omitKey)
+        {
+            request.Headers.Add("Idempotency-Key", key ?? Guid.NewGuid().ToString());
+        }
+
+        return client.SendAsync(request);
     }
 }
