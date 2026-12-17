@@ -42,6 +42,9 @@ try
     // Gotcha: if the service stops before it ever committed (no event consumed yet), the next start is again
     // "no offset" -> Latest, and the events produced in between are skipped. For notifications that is fine; for
     // business consumers (Account/Transfer Service) it would lose money movements, which is why they use Earliest.
+    // The same setting also applies to each notification retry worker (its group on <topic>.retry): a new retry
+    // group starts at the end of the retry topic, so retry copies produced before its first commit are skipped.
+    // Acceptable for notifications (a lost retry is a missed push, not lost money).
     const string service = "notification-service";
     builder.Services.AddKafkaConsumer<AccountDebited, AccountDebitedNotificationHandler>(service, AutoOffsetReset.Latest);
     builder.Services.AddKafkaConsumer<AccountCreditFailed, AccountCreditFailedNotificationHandler>(service, AutoOffsetReset.Latest);

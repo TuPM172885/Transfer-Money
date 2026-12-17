@@ -38,7 +38,7 @@ public sealed class AccountCache(IConnectionMultiplexer redis, ILogger<AccountCa
             var value = await redis.GetDatabase().StringGetAsync(KeyOf(accountId));
             return value.IsNullOrEmpty ? null : JsonSerializer.Deserialize<AccountResponse>(value.ToString(), Json);
         }
-        catch (Exception ex) when (ex is RedisException or JsonException)
+        catch (Exception ex) when (RedisFailures.IsRedisFailure(ex) || ex is JsonException)
         {
             logger.LogWarning(ex, "Account cache read failed for {AccountId}, falling back to the DB", accountId);
             return null;
@@ -51,7 +51,7 @@ public sealed class AccountCache(IConnectionMultiplexer redis, ILogger<AccountCa
         {
             await redis.GetDatabase().StringSetAsync(KeyOf(account.Id), JsonSerializer.Serialize(account, Json), Ttl);
         }
-        catch (RedisException ex)
+        catch (Exception ex) when (RedisFailures.IsRedisFailure(ex))
         {
             logger.LogWarning(ex, "Account cache write failed for {AccountId}", account.Id);
         }
@@ -64,7 +64,7 @@ public sealed class AccountCache(IConnectionMultiplexer redis, ILogger<AccountCa
         {
             await redis.GetDatabase().KeyDeleteAsync(KeyOf(accountId));
         }
-        catch (RedisException ex)
+        catch (Exception ex) when (RedisFailures.IsRedisFailure(ex))
         {
             logger.LogWarning(ex, "Account cache eviction failed for {AccountId}: may be stale for up to {Ttl}", accountId, Ttl);
         }

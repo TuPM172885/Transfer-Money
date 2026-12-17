@@ -129,17 +129,7 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
     /// <inheritdoc />
     protected override async Task ProcessAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> result, CancellationToken ct)
     {
-        // 1. Not due yet: park the partition instead of sleeping. A missing/unparsable header means "process now".
-        if (ReadLongHeader(result, MessageHeaders.RetryNotBefore) is { } notBeforeMs)
-        {
-            var notBefore = DateTimeOffset.FromUnixTimeMilliseconds(notBeforeMs);
-            if (DateTimeOffset.UtcNow < notBefore)
-            {
-                PauseUntil(consumer, result, notBefore);
-                return;
-            }
-        }
-
+        // 1. Owner filter FIRST, before the not-before wait: a foreign copy must never pause our partition.
         // Kafka lesson: <topic>.retry is shared by every consumer group that consumes <topic> (e.g. account.debited is
         // read by transfer-service and notification-service). Each group's retry worker therefore sees EVERY copy,
         // including copies produced by another group's failures. Filter by owner (x-consumer-group): skip and commit
@@ -152,6 +142,17 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
                 result.TopicPartitionOffset, ownerGroup);
             Commit(consumer, result);
             return;
+        }
+
+        // 2. Not due yet: park the partition instead of sleeping. A missing/unparsable header means "process now".
+        if (ReadLongHeader(result, MessageHeaders.RetryNotBefore) is { } notBeforeMs)
+        {
+            var notBefore = DateTimeOffset.FromUnixTimeMilliseconds(notBeforeMs);
+            if (DateTimeOffset.UtcNow < notBefore)
+            {
+                PauseUntil(consumer, result, notBefore);
+                return;
+            }
         }
 
         if (ownerGroup is null)
@@ -176,7 +177,7 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
             return;
         }
 
-        // 2. Due: run the handler exactly once.
+        // 3. Due: run the handler exactly once.
         try
         {
             await InvokeHandlerAsync(evt, result, inboxGroup, round, ct);
@@ -212,7 +213,7 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
             return;
         }
 
-        // 3. Success.
+        // 4. Success.
         Logger.LogInformation("{EventType} {EventId} succeeded in retry round {Round}", evt.EventType, evt.EventId, round);
         Commit(consumer, result);
     }

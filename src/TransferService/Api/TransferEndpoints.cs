@@ -81,9 +81,9 @@ public static class TransferEndpoints
         {
             claim = await idempotency.TryBeginAsync(idempotencyKey!, requestHash);
         }
-        catch (RedisException ex)
+        catch (Exception ex) when (RedisFailures.IsRedisFailure(ex))
         {
-            // Fail CLOSED: without the guard we cannot tell a retry from a new request, and a duplicate transfer
+            // Timeouts (hung Redis) count as unavailable too. Fail CLOSED: without the guard we cannot tell a retry from a new request, and a duplicate transfer
             // moves real money twice. Refusing (503, client retries later with the same key) is the safe side.
             // Reads (GET) do not need Redis and keep working.
             logger.LogWarning(ex, "Redis unavailable, refusing transfer request with Idempotency-Key {Key}", idempotencyKey);
@@ -134,6 +134,10 @@ public static class TransferEndpoints
         // Kafka is not touched here at all: OutboxPublisher sends the event right after the commit, and if Kafka is
         // down it keeps retrying until it is back. The API therefore answers 202 even while Kafka is unavailable.
         // (One SaveChanges with two INSERTs would also be atomic; the explicit transaction makes the boundary visible.)
+        //
+        // Set right before COMMIT is sent. A failure after this point is ambiguous: the connection may have dropped
+        // AFTER Postgres applied the commit, so the transfer may exist even though we got an exception.
+        var commitAttempted = false;
         try
         {
             await using var tx = await db.Database.BeginTransactionAsync();
@@ -144,17 +148,20 @@ public static class TransferEndpoints
             outbox.Add(evt, transfer.FromAccountId);
 
             await db.SaveChangesAsync();
+            commitAttempted = true;
             await tx.CommitAsync();
         }
-        catch
+        catch when (!commitAttempted)
         {
-            // Nothing was committed: free the key so the client can retry with it right away. If even this fails,
-            // the claim expires after its TTL (until then retries get 409, never a duplicate).
+            // Failed before COMMIT, so nothing was committed: free the key so the client can retry with it right
+            // away. If even this fails, the claim expires after its TTL (until then retries get 409, never a duplicate).
+            // If the commit WAS attempted, this filter is false and the claim stays in place on purpose: releasing it
+            // after an ambiguous commit could let a retry create a duplicate transfer. Retries get 409 until the TTL.
             try
             {
                 await idempotency.ReleaseAsync(idempotencyKey!);
             }
-            catch (RedisException ex)
+            catch (Exception ex) when (RedisFailures.IsRedisFailure(ex))
             {
                 logger.LogWarning(ex, "Could not release Idempotency-Key {Key}", idempotencyKey);
             }
@@ -178,8 +185,9 @@ public static class TransferEndpoints
             await idempotency.CompleteAsync(idempotencyKey!, new IdempotencyRecord(
                 IdempotencyRecord.Completed, requestHash, transfer.Id, StatusCodes.Status202Accepted, location, body));
         }
-        catch (RedisException ex)
+        catch (Exception ex) when (RedisFailures.IsRedisFailure(ex))
         {
+            // Best-effort: any Redis failure (including a timeout) is logged and the 202 still goes out.
             logger.LogWarning(ex, "Transfer {TransferId} created but Idempotency-Key {Key} could not be marked completed",
                 transfer.Id, idempotencyKey);
         }

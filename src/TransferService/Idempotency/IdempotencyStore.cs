@@ -53,7 +53,7 @@ public sealed record IdempotencyResult(IdempotencyOutcome Outcome, IdempotencyRe
 /// stop a single transfer from being debited twice, but only the idempotency key stops a retried HTTP request
 /// from creating a SECOND transfer.</para>
 /// </remarks>
-public sealed class IdempotencyStore(IConnectionMultiplexer redis)
+public sealed class IdempotencyStore(IConnectionMultiplexer redis, ILogger<IdempotencyStore> logger)
 {
     public static readonly TimeSpan Ttl = TimeSpan.FromHours(24);
 
@@ -63,7 +63,8 @@ public sealed class IdempotencyStore(IConnectionMultiplexer redis)
 
     /// <summary>
     /// <c>SET idem:transfer:{key} {in-progress} NX EX 86400</c>: only one request can claim a key.
-    /// Throws <see cref="RedisException"/> (or a subclass) when Redis is unreachable: the caller fails closed.
+    /// Throws a Redis exception (see <see cref="RedisFailures"/>, timeouts included) when Redis is unreachable:
+    /// the caller fails closed.
     /// </summary>
     public async Task<IdempotencyResult> TryBeginAsync(string idempotencyKey, string requestHash)
     {
@@ -83,7 +84,23 @@ public sealed class IdempotencyStore(IConnectionMultiplexer redis)
             return new IdempotencyResult(IdempotencyOutcome.InProgress);
         }
 
-        var record = JsonSerializer.Deserialize<IdempotencyRecord>(existing.ToString(), Json)!;
+        IdempotencyRecord? record;
+        try
+        {
+            record = JsonSerializer.Deserialize<IdempotencyRecord>(existing.ToString(), Json);
+        }
+        catch (JsonException ex)
+        {
+            record = null;
+            logger.LogWarning(ex, "Unreadable value under Idempotency-Key {Key}; treating it as in-progress", idempotencyKey);
+        }
+
+        if (record is null)
+        {
+            // Corrupt or foreign value: we cannot tell whether a transfer exists, so answer 409 (never a duplicate).
+            return new IdempotencyResult(IdempotencyOutcome.InProgress);
+        }
+
         if (record.RequestHash != requestHash)
         {
             return new IdempotencyResult(IdempotencyOutcome.PayloadMismatch, record);
