@@ -53,7 +53,7 @@ Bản sao giữ **nguyên byte value, key và mọi header gốc** (kể cả `e
 | `x-original-partition` | partition trên topic gốc | như trên |
 | `x-original-offset` | offset trên topic gốc | như trên |
 | `x-consumer-group` | group của consumer **chính**, ví dụ `account-service.transfer-requested` | như trên |
-| `x-retry-count` | vòng retry: 1, 2, 3; trên DLQ = số vòng đã chạy (0 nếu là poison) | mỗi lần copy |
+| `x-retry-count` | vòng retry: 1, 2, 3; trên DLQ = số vòng retry đã chạy; 0 nếu là poison ngay trên topic gốc (poison phát hiện trong retry worker giữ nguyên số vòng hiện tại) | mỗi lần copy |
 | `x-retry-not-before` | unix ms, không được xử lý trước thời điểm này | mỗi lần copy sang `.retry` |
 | `x-error` | message của exception cuối, cắt còn 1000 ký tự | mỗi lần copy |
 | `x-error-type` | tên đầy đủ của kiểu exception | mỗi lần copy |
@@ -66,7 +66,7 @@ Kafka cho phép header trùng key, nên trước khi thêm phải `Headers.Remov
 
 **Trên topic gốc** (group `<service>.<topic>`, như hiện tại):
 
-1. Deserialize lỗi (`JsonException`, `UnknownEventTypeException`) hoặc handler ném `PoisonMessageException` → **thẳng `.dlq`** (`x-retry-count = 0`), rồi commit offset. Retry không bao giờ sửa được loại lỗi này.
+1. Deserialize lỗi (`JsonException`, `UnknownEventTypeException`) hoặc handler ném `PoisonMessageException` → **thẳng `.dlq`** (`x-retry-count = 0` nếu xảy ra trên topic gốc; nếu xảy ra ở retry worker thì giữ số vòng hiện tại). Với lỗi từ handler, chỉ `PoisonMessageException` là poison; `JsonException` khác được retry bình thường, rồi commit offset. Retry không bao giờ sửa được loại lỗi này.
 2. Handler ném exception khác → **retry tại chỗ**: seek lại + backoff (1 s, 2 s), tối đa **3 lần thử** tổng cộng.
 3. Vẫn lỗi → produce bản sao lên `<topic>.retry` với `x-retry-count = 1`, `x-retry-not-before = now + 5 s`, rồi **commit offset gốc**. Partition gốc chạy tiếp, không còn bị một message chặn mãi.
 4. `OperationCanceledException` lúc tắt host → không commit, không copy (như hiện tại).

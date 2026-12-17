@@ -155,7 +155,8 @@ public static class MessageHeaders
 
     /// <summary>
     /// Retry round of this copy: 1 on the first copy to <c>.retry</c>, then 2, 3. On a DLQ copy: the number of retry
-    /// rounds already done (0 when it went straight to the DLQ as a poison message).
+    /// rounds already done; 0 if it was poison on the original topic (poison found inside the retry worker keeps the
+    /// round it was in).
     /// </summary>
     public const string RetryCount = "x-retry-count";
 

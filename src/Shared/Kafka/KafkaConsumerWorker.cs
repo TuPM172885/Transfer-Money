@@ -54,7 +54,7 @@ public class KafkaConsumerWorker<TEvent> : KafkaWorkerBase<TEvent>
         consumer.Consume(ct);
 
     /// <inheritdoc />
-    protected override void OnPartitionsRemoved(IReadOnlyList<TopicPartition> partitions)
+    protected override void OnPartitionsRemoved(IConsumer<string, byte[]> consumer, IReadOnlyList<TopicPartition> partitions)
     {
         foreach (var tp in partitions)
         {
@@ -88,7 +88,7 @@ public class KafkaConsumerWorker<TEvent> : KafkaWorkerBase<TEvent>
             // Shutting down mid-message: do not commit; whoever owns the partition next re-reads it.
             throw;
         }
-        catch (Exception ex) when (IsPoison(ex))
+        catch (Exception ex) when (IsHandlerPoison(ex))
         {
             Logger.LogError(ex, "Poison {EventType} {EventId} (correlationId {CorrelationId}): sending to {Dlq}",
                 evt.EventType, evt.EventId, evt.CorrelationId, Registration.DlqTopic);

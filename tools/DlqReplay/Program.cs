@@ -168,11 +168,6 @@ List<ConsumeResult<string?, byte[]?>> Read(Offset from, Offset toExclusive)
     while (true)
     {
         var r = consumer.Consume(readTimeout) ?? throw new TimeoutException($"No message from {dlq} within {readTimeout}.");
-        if (r.IsPartitionEOF)
-        {
-            break;
-        }
-
         list.Add(r);
         if (r.Offset.Value >= toExclusive.Value - 1)
         {
@@ -190,7 +185,13 @@ IProducer<string?, byte[]?> BuildProducer() =>
 
 async Task ReplayAsync(IProducer<string?, byte[]?> producer, ConsumeResult<string?, byte[]?> m)
 {
-    var target = Header(m, MessageHeaders.OriginalTopic) ?? topic;
+    // Always the topic given on the command line; a DLQ message that says it came from elsewhere is not replayed.
+    var target = topic;
+    if (Header(m, MessageHeaders.OriginalTopic) is { } original && original != topic)
+    {
+        Console.Error.WriteLine($"SKIPPED {dlq} @ {m.Offset.Value}: x-original-topic={original} but replay target is {topic}.");
+        return;
+    }
 
     // Keep the original headers (eventType, ...) but drop every x-* header: on the original topic the message must look
     // like it did the first time, so a new failure starts a fresh retry cycle with fresh x-original-* headers.

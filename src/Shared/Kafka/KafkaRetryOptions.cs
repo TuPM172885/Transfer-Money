@@ -31,7 +31,10 @@ public sealed class KafkaRetryOptions
     /// </remarks>
     public TimeSpan[]? RetryDelays { get; set; }
 
-    /// <summary>Number of retry rounds (= number of effective delays, at least 3).</summary>
+    /// <summary>
+    /// Number of retry rounds: the number of configured delays, but never fewer than the 3 defaults (a shorter list is
+    /// filled up with <see cref="DefaultRetryDelays"/>; a longer list gives more rounds).
+    /// </summary>
     public int RetryRounds => Math.Max(RetryDelays?.Length ?? 0, DefaultRetryDelays.Count);
 
     /// <summary>Delay before retry round <paramref name="round"/> (1-based).</summary>

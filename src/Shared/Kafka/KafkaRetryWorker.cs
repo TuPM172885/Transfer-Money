@@ -77,12 +77,42 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
     }
 
     /// <inheritdoc />
-    protected override void OnPartitionsRemoved(IReadOnlyList<TopicPartition> partitions)
+    protected override void OnPartitionsAssigned(IConsumer<string, byte[]> consumer, IReadOnlyList<TopicPartition> partitions)
+    {
+        // Defensive: with the cooperative-sticky assignor the client keeps the app-level "paused" flag of a partition
+        // across revoke -> re-assign. We forgot our _pausedUntil entry, so nobody would ever resume it and retries
+        // would silently stop. Resume is harmless for partitions that are not paused.
+        TryResume(consumer, partitions);
+    }
+
+    /// <inheritdoc />
+    protected override void OnPartitionsRemoved(IConsumer<string, byte[]> consumer, IReadOnlyList<TopicPartition> partitions)
     {
         // Not ours any more. The next owner reads from the committed offset and pauses on its own if needed.
+        // Also clear the client-side pause flag of partitions we had paused (see OnPartitionsAssigned).
+        var wasPaused = partitions.Where(_pausedUntil.ContainsKey).ToList();
         foreach (var tp in partitions)
         {
             _pausedUntil.Remove(tp);
+        }
+
+        TryResume(consumer, wasPaused);
+    }
+
+    private void TryResume(IConsumer<string, byte[]> consumer, IReadOnlyCollection<TopicPartition> partitions)
+    {
+        if (partitions.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            consumer.Resume(partitions);
+        }
+        catch (KafkaException ex)
+        {
+            Logger.LogWarning("Could not resume {Partitions}: {Reason}", string.Join(", ", partitions), ex.Error.Reason);
         }
     }
 
@@ -125,7 +155,7 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
         {
             throw; // shutting down: no commit, no copy
         }
-        catch (Exception ex) when (IsPoison(ex))
+        catch (Exception ex) when (IsHandlerPoison(ex))
         {
             Logger.LogError(ex, "Poison {EventType} {EventId} in retry round {Round}: sending to {Dlq}",
                 evt.EventType, evt.EventId, round, Registration.DlqTopic);

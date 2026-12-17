@@ -61,11 +61,17 @@ public abstract class KafkaWorkerBase<TEvent> : BackgroundService
     protected ILogger Logger { get; }
 
     /// <summary>
-    /// Errors that no retry can ever fix: the payload is not valid JSON / not a known event, or the handler said so.
-    /// Such a message goes straight to the DLQ (ADR 0004 section 4.1).
+    /// Poison <b>during deserialization</b>: the payload is not valid JSON / not a known event. Retrying can never fix
+    /// that, so the message goes straight to the DLQ (ADR 0004 section 4.1). Use only around <see cref="Deserialize"/>.
     /// </summary>
     protected static bool IsPoison(Exception ex) =>
         ex is JsonException or UnknownEventTypeException or PoisonMessageException;
+
+    /// <summary>
+    /// Poison <b>thrown by the handler</b>: only <see cref="PoisonMessageException"/> says "never retry". Any other
+    /// exception, even a <see cref="JsonException"/> from e.g. a downstream call, is a normal failure and is retried.
+    /// </summary>
+    protected static bool IsHandlerPoison(Exception ex) => ex is PoisonMessageException;
 
     /// <summary>Next message, or null when there is none for now (only with a timeout).</summary>
     protected abstract ConsumeResult<string, byte[]>? ConsumeNext(IConsumer<string, byte[]> consumer, CancellationToken ct);
@@ -74,7 +80,12 @@ public abstract class KafkaWorkerBase<TEvent> : BackgroundService
     protected abstract Task ProcessAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> result, CancellationToken ct);
 
     /// <summary>Called when partitions are revoked or lost, to forget per-partition state.</summary>
-    protected virtual void OnPartitionsRemoved(IReadOnlyList<TopicPartition> partitions)
+    protected virtual void OnPartitionsRemoved(IConsumer<string, byte[]> consumer, IReadOnlyList<TopicPartition> partitions)
+    {
+    }
+
+    /// <summary>Called when partitions are assigned (at start and after every rebalance).</summary>
+    protected virtual void OnPartitionsAssigned(IConsumer<string, byte[]> consumer, IReadOnlyList<TopicPartition> partitions)
     {
     }
 
@@ -287,23 +298,26 @@ public abstract class KafkaWorkerBase<TEvent> : BackgroundService
         // Shared defaults: EnableAutoCommit = false, AutoOffsetReset = Earliest (see KafkaConfigFactory).
         new ConsumerBuilder<string, byte[]>(_options.CreateConsumerConfig(KafkaGroupId))
             // Partitions given to this instance (at start and after every rebalance).
-            .SetPartitionsAssignedHandler((_, partitions) =>
-                Logger.LogInformation("{Topic}: partitions assigned {Partitions}", SubscribedTopic, Format(partitions)))
+            .SetPartitionsAssignedHandler((c, partitions) =>
+            {
+                Logger.LogInformation("{Topic}: partitions assigned {Partitions}", SubscribedTopic, Format(partitions));
+                OnPartitionsAssigned(c, partitions);
+            })
             // Partitions taken away cleanly (another instance joined/left, or we are closing).
             // We commit after every message, so there is nothing pending to commit here.
-            .SetPartitionsRevokedHandler((_, partitions) =>
+            .SetPartitionsRevokedHandler((c, partitions) =>
             {
                 var tps = partitions.Select(p => p.TopicPartition).ToList();
                 Logger.LogInformation("{Topic}: partitions revoked {Partitions}", SubscribedTopic, Format(tps));
-                OnPartitionsRemoved(tps);
+                OnPartitionsRemoved(c, tps);
             })
             // Partitions lost without a clean revoke (e.g. session timeout): another instance may
             // already be processing them.
-            .SetPartitionsLostHandler((_, partitions) =>
+            .SetPartitionsLostHandler((c, partitions) =>
             {
                 var tps = partitions.Select(p => p.TopicPartition).ToList();
                 Logger.LogWarning("{Topic}: partitions lost {Partitions}", SubscribedTopic, Format(tps));
-                OnPartitionsRemoved(tps);
+                OnPartitionsRemoved(c, tps);
             })
             .SetErrorHandler((_, error) =>
                 Logger.LogWarning("Kafka consumer error {Code}: {Reason} (fatal={IsFatal})", error.Code, error.Reason, error.IsFatal))
