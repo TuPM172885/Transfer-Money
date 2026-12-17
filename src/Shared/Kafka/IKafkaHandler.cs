@@ -37,7 +37,7 @@ public sealed record KafkaMessageContext(string ConsumerGroup, ConsumeResult<str
 /// </summary>
 public sealed record KafkaConsumerRegistration
 {
-    public KafkaConsumerRegistration(string service, string topic, Type handlerType)
+    public KafkaConsumerRegistration(string service, string topic, Type handlerType, AutoOffsetReset? autoOffsetReset = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(service);
         ArgumentException.ThrowIfNullOrWhiteSpace(topic);
@@ -45,6 +45,7 @@ public sealed record KafkaConsumerRegistration
         Service = service;
         Topic = topic;
         HandlerType = handlerType;
+        AutoOffsetReset = autoOffsetReset;
         // RetryOf/DlqOf throw if the topic has no retry/DLQ topic: fail at startup, not at the first error.
         RetryTopic = Topics.RetryOf(topic);
         DlqTopic = Topics.DlqOf(topic);
@@ -69,6 +70,12 @@ public sealed record KafkaConsumerRegistration
 
     /// <summary>Group of the main consumer, e.g. <c>account-service.account-credit-requested</c>. Also the inbox name.</summary>
     public string MainGroupId { get; }
+
+    /// <summary>
+    /// Where both workers start when their group has no committed offset yet. null = the project default
+    /// (<see cref="Confluent.Kafka.AutoOffsetReset.Earliest"/>, see <see cref="KafkaConfigFactory.CreateConsumerConfig"/>).
+    /// </summary>
+    public AutoOffsetReset? AutoOffsetReset { get; }
 
     /// <summary>Group of the retry consumer, e.g. <c>account-service.account-credit-requested-retry</c>.</summary>
     public string RetryGroupId { get; }

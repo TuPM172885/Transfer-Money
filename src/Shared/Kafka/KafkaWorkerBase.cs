@@ -294,9 +294,18 @@ public abstract class KafkaWorkerBase<TEvent> : BackgroundService
         }
     }
 
-    private IConsumer<string, byte[]> BuildConsumer() =>
+    private IConsumer<string, byte[]> BuildConsumer()
+    {
         // Shared defaults: EnableAutoCommit = false, AutoOffsetReset = Earliest (see KafkaConfigFactory).
-        new ConsumerBuilder<string, byte[]>(_options.CreateConsumerConfig(KafkaGroupId))
+        var config = _options.CreateConsumerConfig(KafkaGroupId);
+        if (Registration.AutoOffsetReset is { } reset)
+        {
+            // Per-consumer override (AddKafkaConsumer(..., autoOffsetReset)). Only used while the group has no
+            // committed offset for a partition; once it has one, the consumer always resumes from there.
+            config.AutoOffsetReset = reset;
+        }
+
+        return new ConsumerBuilder<string, byte[]>(config)
             // Partitions given to this instance (at start and after every rebalance).
             .SetPartitionsAssignedHandler((c, partitions) =>
             {
@@ -322,6 +331,7 @@ public abstract class KafkaWorkerBase<TEvent> : BackgroundService
             .SetErrorHandler((_, error) =>
                 Logger.LogWarning("Kafka consumer error {Code}: {Reason} (fatal={IsFatal})", error.Code, error.Reason, error.IsFatal))
             .Build();
+    }
 
     private static string Format(IEnumerable<TopicPartition> partitions)
     {

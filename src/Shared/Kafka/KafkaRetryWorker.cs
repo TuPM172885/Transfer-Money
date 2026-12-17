@@ -110,11 +110,21 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
         {
             consumer.Resume(partitions);
         }
+        catch (KafkaException ex) when (IsNotPausedOrUnknown(ex))
+        {
+            // Expected on a fresh assignment: the partition is not known/paused yet, so there is nothing to resume.
+            Logger.LogDebug("Nothing to resume for {Partitions}: {Reason}", string.Join(", ", partitions), ex.Error.Reason);
+        }
         catch (KafkaException ex)
         {
             Logger.LogWarning("Could not resume {Partitions}: {Reason}", string.Join(", ", partitions), ex.Error.Reason);
         }
     }
+
+    private static bool IsNotPausedOrUnknown(KafkaException ex) =>
+        ex.Error.Code is ErrorCode.Local_UnknownPartition or ErrorCode.Local_State or ErrorCode.Local_InvalidArg
+        || ex.Error.Reason.Contains("not paused", StringComparison.OrdinalIgnoreCase)
+        || ex.Error.Reason.Contains("unknown", StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc />
     protected override async Task ProcessAsync(IConsumer<string, byte[]> consumer, ConsumeResult<string, byte[]> result, CancellationToken ct)
@@ -130,9 +140,29 @@ public class KafkaRetryWorker<TEvent> : KafkaWorkerBase<TEvent>
             }
         }
 
+        // Kafka lesson: <topic>.retry is shared by every consumer group that consumes <topic> (e.g. account.debited is
+        // read by transfer-service and notification-service). Each group's retry worker therefore sees EVERY copy,
+        // including copies produced by another group's failures. Filter by owner (x-consumer-group): skip and commit
+        // what is not ours; the owner's own retry worker reads it with its own group. Alternative design: one retry
+        // topic per group (<group>.<topic>.retry), which needs no filtering but multiplies topics.
+        var ownerGroup = ReadStringHeader(result, MessageHeaders.ConsumerGroup);
+        if (ownerGroup is not null && ownerGroup != Registration.MainGroupId)
+        {
+            Logger.LogDebug("Copy at {TopicPartitionOffset} belongs to another consumer group ({Owner}); skipping",
+                result.TopicPartitionOffset, ownerGroup);
+            Commit(consumer, result);
+            return;
+        }
+
+        if (ownerGroup is null)
+        {
+            Logger.LogWarning("Copy at {TopicPartitionOffset} has no {Header} header; treating it as ours ({Group})",
+                result.TopicPartitionOffset, MessageHeaders.ConsumerGroup, Registration.MainGroupId);
+        }
+
         var round = (int)Math.Clamp(ReadLongHeader(result, MessageHeaders.RetryCount) ?? 1, 1, int.MaxValue);
         // The main consumer's group: the inbox must see the same name as on the original topic.
-        var inboxGroup = ReadStringHeader(result, MessageHeaders.ConsumerGroup) ?? Registration.MainGroupId;
+        var inboxGroup = Registration.MainGroupId;
 
         TEvent evt;
         try

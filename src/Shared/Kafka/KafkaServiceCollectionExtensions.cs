@@ -1,3 +1,4 @@
+using Confluent.Kafka;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -50,14 +51,18 @@ public static class KafkaServiceCollectionExtensions
     /// <example><c>builder.Services.AddKafkaConsumer&lt;CreditRequested, CreditRequestedHandler&gt;("account-service");</c></example>
     /// <param name="services">The service collection.</param>
     /// <param name="service">Service part of the group ids, e.g. <c>account-service</c>.</param>
+    /// <param name="autoOffsetReset">Where to start when the group has no committed offset yet. Leave null for the
+    /// project default (Earliest: a new group reads the whole topic). Pass <see cref="AutoOffsetReset.Latest"/> for
+    /// consumers that only care about what happens from now on (e.g. live notifications).</param>
     /// <typeparam name="TEvent">Event type; its topic comes from <see cref="EventTypes"/> (one event type per topic).</typeparam>
     /// <typeparam name="THandler">Business logic, shared by both workers.</typeparam>
-    public static IServiceCollection AddKafkaConsumer<TEvent, THandler>(this IServiceCollection services, string service)
+    public static IServiceCollection AddKafkaConsumer<TEvent, THandler>(
+        this IServiceCollection services, string service, AutoOffsetReset? autoOffsetReset = null)
         where TEvent : IntegrationEvent
         where THandler : class, IKafkaHandler<TEvent>
     {
         var topic = EventTypes.All.Single(e => e.ClrType == typeof(TEvent)).Topic;
-        var registration = new KafkaConsumerRegistration(service, topic, typeof(THandler));
+        var registration = new KafkaConsumerRegistration(service, topic, typeof(THandler), autoOffsetReset);
 
         services.AddKafkaPublisher(); // the workers copy failed messages to .retry / .dlq with the shared producer
         services.TryAddScoped<THandler>();
