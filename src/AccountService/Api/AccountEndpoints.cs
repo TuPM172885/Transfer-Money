@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using TransferMoney.AccountService.Caching;
 using TransferMoney.AccountService.Data;
 
 namespace TransferMoney.AccountService.Api;
@@ -22,11 +23,26 @@ public static class AccountEndpoints
             return Results.Ok(accounts.Select(ToResponse));
         });
 
-        // TODO phase 5: cache-aside in Redis (docs/PLAN.md section 6).
-        group.MapGet("/{id:guid}", async (Guid id, AccountDbContext db, CancellationToken ct) =>
+        // Cache-aside (docs/PLAN.md section 6): Redis first, else Postgres and fill the cache. The list above is not
+        // cached (one key per account keeps eviction simple). X-Cache shows HIT/MISS, for learning only.
+        group.MapGet("/{id:guid}", async (Guid id, HttpContext http, AccountCache cache, AccountDbContext db, CancellationToken ct) =>
         {
+            if (await cache.GetAsync(id) is { } cached)
+            {
+                http.Response.Headers["X-Cache"] = "HIT";
+                return Results.Ok(cached);
+            }
+
+            http.Response.Headers["X-Cache"] = "MISS";
             var account = await db.Accounts.AsNoTracking().SingleOrDefaultAsync(a => a.Id == id, ct);
-            return account is null ? Results.NotFound() : Results.Ok(ToResponse(account));
+            if (account is null)
+            {
+                return Results.NotFound(); // not cached: a missing id is cheap to look up and may be created later
+            }
+
+            var response = ToResponse(account);
+            await cache.SetAsync(response);
+            return Results.Ok(response);
         });
 
         group.MapGet("/{id:guid}/ledger", async (Guid id, AccountDbContext db, CancellationToken ct) =>

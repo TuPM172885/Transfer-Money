@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using TransferMoney.AccountService.Caching;
 using TransferMoney.AccountService.Data;
 using TransferMoney.Shared.Contracts;
 using TransferMoney.Shared.Inbox;
@@ -26,6 +27,7 @@ public sealed class TransferRequestedHandler(
     AccountDbContext db,
     IInbox inbox,
     IOutbox outbox,
+    AccountCache cache,
     ILogger<TransferRequestedHandler> logger) : IKafkaHandler<TransferRequested>
 {
     public async Task HandleAsync(TransferRequested evt, KafkaMessageContext context, CancellationToken ct)
@@ -108,6 +110,10 @@ public sealed class TransferRequestedHandler(
 
         // 6. Commit: balance, ledger, inbox mark and outbox rows become visible together.
         await tx.CommitAsync(ct);
+
+        // Balance changed: evict the cached GET /api/accounts/{id} AFTER the commit (why after: see AccountCache).
+        // Never throws, so a Redis problem cannot roll back or retry a debit/credit that is already committed.
+        await cache.EvictAsync(evt.FromAccountId);
 
         logger.LogInformation("Debited {Amount} from {AccountId} for transfer {TransferId}", evt.Amount, evt.FromAccountId, transferId);
     }

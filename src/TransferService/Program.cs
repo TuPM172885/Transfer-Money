@@ -8,10 +8,12 @@ using TransferMoney.Shared.Outbox;
 using TransferMoney.TransferService.Api;
 using TransferMoney.TransferService.Consumers;
 using TransferMoney.TransferService.Data;
+using TransferMoney.TransferService.Idempotency;
 using TransferMoney.TransferService.Saga;
 
 // Phase 4: REST API + saga state machine driven by Account Service events, with the transactional outbox,
-// an idempotent consumer (processed_messages) and retry topics + DLQ (ADR 0004). No Redis idempotency key yet (phase 5).
+// an idempotent consumer (processed_messages) and retry topics + DLQ (ADR 0004).
+// Phase 5: Redis idempotency key on POST /api/transfers (header Idempotency-Key, see IdempotencyStore).
 
 // Bootstrap logger: lets us log errors that happen before the host is built.
 Log.Logger = new LoggerConfiguration()
@@ -35,6 +37,9 @@ try
         .UseSnakeCaseNamingConvention()
         // Wakes the outbox publisher right after a transaction with outbox rows commits.
         .AddInterceptors(services.GetRequiredService<OutboxSignalInterceptor>()));
+
+    // Redis: idempotency keys of POST /api/transfers (docs/PLAN.md section 6).
+    builder.Services.AddRedis(builder.Configuration);
 
     builder.Services.AddKafkaOptions(builder.Configuration);
     // Events are written to outbox_messages in the same transaction as the transfer; OutboxPublisher sends them.
