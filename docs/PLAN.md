@@ -1,0 +1,157 @@
+# Kế hoạch MVP – App chuyển tiền để học Apache Kafka
+
+> Stack: .NET 10 (BE) · React + Vite (FE) · PostgreSQL · Redis · Apache Kafka — chạy toàn bộ ở local.
+
+## 1. Mục tiêu học
+
+App chỉ là cái cớ. Thứ cần học là các khái niệm Kafka sau, và mỗi khái niệm gắn với một tính năng cụ thể:
+
+| Khái niệm Kafka | Gắn với phần nào trong app |
+|---|---|
+| Topic, partition, message key | Các event chuyển tiền, key = `accountId` |
+| Thứ tự message trong một partition | Hai giao dịch trên cùng một tài khoản luôn được xử lý lần lượt, không bị race condition |
+| Consumer group, rebalance | Chạy 2–3 instance của Account Service cùng lúc |
+| Offset, commit thủ công | Chỉ commit sau khi ghi DB thành công |
+| At-least-once, idempotent consumer | Message bị giao trùng thì không trừ tiền hai lần |
+| Transactional Outbox | Ghi DB và publish event mà không mất event |
+| Saga (choreography), compensation | Trừ tiền xong nhưng cộng tiền lỗi thì hoàn tiền |
+| Retry topic, Dead Letter Queue (DLQ) | Xử lý message lỗi (poison message) |
+| Replay | Reset offset để dựng lại dữ liệu |
+
+## 2. Kiến trúc
+
+```
+React (Vite)
+   │  REST + SignalR
+   ▼
+Transfer Service (.NET) ──► Postgres: transfer_db
+   │  outbox → Kafka
+   ▼
+┌──────────── Kafka (KRaft, 1 broker) ────────────┐
+│ transfer.requested   account.debited            │
+│ account.credited     account.debit-failed       │
+│ account.credit-failed transfer.completed/failed │
+│ *.retry  *.dlq                                  │
+└─────────────────────────────────────────────────┘
+   ▲               ▲
+Account Service   Notification Service
+(Postgres:        (SignalR push lên FE,
+ account_db,       xoá cache Redis)
+ Redis cache)
+```
+
+Có 3 service, mỗi service một database riêng (dùng chung một instance Postgres, tách thành nhiều DB). Cách tách này buộc các service phải giao tiếp với nhau qua Kafka.
+
+## 3. Luồng chuyển tiền (saga)
+
+1. **FE** gọi `POST /api/transfers { fromId, toId, amount }`, kèm header `Idempotency-Key`.
+2. **Transfer Service**:
+   - Kiểm tra idempotency key trong Redis. Nếu key đã tồn tại thì trả lại kết quả cũ.
+   - Trong một transaction DB: insert `transfers` với trạng thái `PENDING`, đồng thời insert `outbox_messages` chứa event `TransferRequested`.
+   - Trả về `202 Accepted` kèm `transferId`.
+3. **Outbox Publisher** (BackgroundService) đọc các dòng outbox chưa gửi, publish lên topic `transfer.requested` với key = `fromId`, rồi đánh dấu đã gửi.
+4. **Account Service** consume `transfer.requested`:
+   - Kiểm tra bảng `processed_messages` để bỏ qua message trùng.
+   - Đủ số dư thì trừ tiền và publish `account.debited`; không đủ thì publish `account.debit-failed`.
+   - Sau khi trừ tiền, phát lệnh cộng tiền cho `toId` (key = `toId`) rồi publish `account.credited`. Nếu tài khoản đích bị khoá thì publish `account.credit-failed`, và bước compensation hoàn tiền cho `fromId`.
+5. **Transfer Service** consume các event kết quả, cập nhật trạng thái `COMPLETED` / `FAILED`, publish `transfer.completed` / `transfer.failed`.
+6. **Notification Service** consume event cuối, xoá cache số dư trong Redis và gửi thông báo qua SignalR để FE cập nhật realtime.
+
+## 4. Thiết kế topic
+
+| Topic | Partitions | Key | Producer → Consumer |
+|---|---|---|---|
+| `transfer.requested` | 3 | fromAccountId | Transfer → Account |
+| `account.credit-requested` | 3 | toAccountId | Account → Account |
+| `account.debited`, `account.credited`, `account.debit-failed`, `account.credit-failed` | 3 | transferId | Account → Transfer |
+| `transfer.completed`, `transfer.failed` | 3 | transferId | Transfer → Notification |
+| `transfer.requested.retry`, `transfer.requested.dlq` | 1 | giữ key gốc | Account → (thủ công) |
+
+Payload là JSON và luôn có: `eventId` (GUID, dùng để chống trùng), `eventType`, `occurredAt`, `correlationId` (= transferId).
+
+## 5. Database (Postgres)
+
+**account_db**
+- `accounts(id, owner_name, balance numeric(18,2), status, version, updated_at)`
+- `ledger_entries(id, account_id, transfer_id, amount, type DEBIT/CREDIT/REFUND, created_at)` — sổ cái, chỉ insert, không update.
+- `processed_messages(event_id PK, processed_at)`
+- `outbox_messages(id, topic, key, payload jsonb, created_at, sent_at)`
+
+**transfer_db**
+- `transfers(id, from_id, to_id, amount, status, failure_reason, created_at, updated_at)`
+- `outbox_messages`, `processed_messages` — giống account_db.
+
+## 6. Redis dùng vào việc gì
+
+- **Idempotency key** của API, TTL 24h.
+- **Cache số dư** khi đọc `GET /accounts/{id}` (cache-aside), xoá cache khi có event thay đổi số dư.
+- (Tuỳ chọn) **Rate limit** số lần chuyển tiền trên mỗi tài khoản mỗi phút.
+
+## 7. Tech stack
+
+**Backend (.NET 10)**
+- `Confluent.Kafka` — dùng client gốc. Chưa dùng MassTransit/Wolverine ở giai đoạn đầu vì chúng che mất các khái niệm cần học.
+- EF Core + `Npgsql`
+- `StackExchange.Redis`
+- ASP.NET Core SignalR
+- Serilog (OpenTelemetry thêm sau)
+
+**Frontend**: React + Vite + TypeScript, `@microsoft/signalr`. Chỉ cần 3 màn hình:
+1. Danh sách tài khoản và số dư
+2. Form chuyển tiền
+3. Lịch sử giao dịch, cập nhật trạng thái realtime
+
+**Hạ tầng local (`docker-compose.yml`)**
+- `apache/kafka` (KRaft, 1 broker, không cần Zookeeper)
+- `kafbat/kafka-ui` — xem topic, partition, offset, consumer lag
+- `postgres:17`
+- `redis:7`
+- (Tuỳ chọn) `pgadmin`
+
+Các service .NET và FE chạy trực tiếp bằng `dotnet run` / `npm run dev` cho dễ debug; chỉ hạ tầng chạy trong Docker.
+
+## 8. Cấu trúc thư mục
+
+```
+transfer-money/
+├── docker-compose.yml
+├── src/
+│   ├── Shared/                 # Event contracts, Kafka helpers, Outbox base
+│   ├── TransferService/        # API + Outbox publisher + result consumer
+│   ├── AccountService/         # API đọc số dư + consumers
+│   └── NotificationService/    # Consumer + SignalR hub
+├── web/                        # React app
+└── docs/
+    ├── PLAN.md                 # File này
+    └── experiments.md          # Ghi chép kết quả các thí nghiệm
+```
+
+## 9. Lộ trình theo giai đoạn
+
+| Giai đoạn | Việc cần làm | Học được |
+|---|---|---|
+| **0. Hạ tầng** (0.5 ngày) | docker-compose, script tạo topic, mở Kafka UI | Broker, topic, partition |
+| **1. Hello Kafka** (1 ngày) | Console producer/consumer bằng .NET, gửi có key và không có key | Partitioning, consumer group, offset |
+| **2. Happy path** (2–3 ngày) | Transfer API → Kafka → Account trừ/cộng tiền → cập nhật trạng thái (chưa outbox) | Event-driven flow, serialize event |
+| **3. Độ tin cậy** (2–3 ngày) | Outbox, idempotent consumer, commit offset thủ công, `EnableIdempotence=true`, `Acks=All` | At-least-once, exactly-once "về mặt nghiệp vụ" |
+| **4. Saga & lỗi** (2 ngày) | Debit-failed, credit-failed và hoàn tiền; retry topic và DLQ | Compensation, poison message |
+| **5. Redis + FE** (2 ngày) | Idempotency key, cache số dư, SignalR, UI React | Tích hợp end-to-end |
+| **6. Thí nghiệm** (tuỳ ý) | Xem mục 10 | Hiểu sâu cách Kafka vận hành |
+
+## 10. Các thí nghiệm nên làm
+
+1. **Chạy 3 instance Account Service** để quan sát rebalance; chạy 4 instance trên 3 partition để thấy một instance nằm không.
+2. **Kill consumer giữa chừng** (trước khi commit offset) → kiểm tra có bị trừ tiền hai lần không. Kỳ vọng: không, nhờ `processed_messages`.
+3. **Bắn 100 giao dịch song song từ cùng một tài khoản** → số dư cuối phải đúng (nhờ key = accountId). Đổi key thành random để thấy lỗi xảy ra.
+4. **Tắt Kafka trong lúc gọi API** → API vẫn nhận request nhờ outbox; event được gửi khi Kafka hoạt động lại.
+5. **Gửi một message JSON hỏng** → message đi vào DLQ.
+6. **Reset offset** consumer group về đầu (`kafka-consumer-groups --reset-offsets`) để thấy replay; idempotency phải chặn được message trùng.
+7. **Theo dõi consumer lag** trên Kafka UI khi thêm `Thread.Sleep` vào consumer.
+
+## 11. Ngoài phạm vi MVP
+
+Authentication, Schema Registry (Avro/Protobuf), Kafka Streams/ksqlDB, cluster nhiều broker, Kubernetes, giao dịch đa tiền tệ.
+
+---
+
+Ước tính: khoảng 2–3 tuần nếu làm buổi tối.
