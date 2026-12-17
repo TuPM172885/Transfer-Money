@@ -6,15 +6,19 @@ Các service (Transfer, Account, Notification) dùng chung phần này để g�
 |---|---|
 | `KafkaOptions`, `AddKafkaOptions(config)` | Đọc section `Kafka` trong `appsettings.json` |
 | `IEventPublisher` / `KafkaEventPublisher` | Gửi một `IntegrationEvent` lên đúng topic của nó, chờ broker xác nhận |
-| `KafkaConsumerWorker<TEvent>` | `BackgroundService` đọc một topic, commit offset sau khi xử lý xong |
-| `AddKafkaPublisher()`, `AddKafkaConsumer<TWorker>()` | Đăng ký vào DI |
+| `IKafkaHandler<TEvent>` | Logic nghiệp vụ cho một loại event (scoped, mỗi message một instance) |
+| `KafkaConsumerWorker<TEvent>` | `BackgroundService` đọc topic gốc, commit offset sau khi xử lý xong, lỗi thì retry tại chỗ → `.retry` / `.dlq` |
+| `KafkaRetryWorker<TEvent>` | `BackgroundService` đọc `<topic>.retry`, chờ tới `x-retry-not-before` (pause partition), gọi **cùng handler** |
+| `KafkaRetryOptions` (`Kafka:Retry`) | Số lần thử tại chỗ và delay từng vòng retry (ADR 0004) |
+| `AddKafkaPublisher()`, `AddKafkaConsumer<TEvent, THandler>(service)` | Đăng ký vào DI |
 
 ## Đăng ký trong `Program.cs`
 
 ```csharp
 builder.Services.AddKafkaOptions(builder.Configuration); // bắt buộc, gọi trước
 builder.Services.AddKafkaPublisher();                    // IEventPublisher (singleton, 1 producer/process)
-builder.Services.AddKafkaConsumer<TransferRequestedConsumer>(); // mỗi worker một dòng
+// mỗi topic một dòng: worker topic gốc + worker retry topic, dùng chung handler
+builder.Services.AddKafkaConsumer<TransferRequested, TransferRequestedHandler>("account-service");
 ```
 
 ## Gửi event
@@ -43,44 +47,49 @@ app.MapPost("/demo", async (IEventPublisher publisher, CancellationToken ct) =>
 ## Nhận event
 
 ```csharp
-public sealed class TransferRequestedConsumer(
-    IServiceScopeFactory scopeFactory,
-    IOptions<KafkaOptions> options,
-    ILogger<TransferRequestedConsumer> logger)
-    : KafkaConsumerWorker<TransferRequested>(
-        Topics.TransferRequested, // topic
-        // group id "account-service.transfer-requested": một group cho mỗi (service, topic),
-        // mọi instance của service dùng chung tên này
-        ConsumerGroupNames.For("account-service", Topics.TransferRequested),
-        scopeFactory, options.Value, logger)
+// Scoped: DbContext, IInbox, IOutbox inject thẳng vào constructor (mỗi message một scope mới).
+public sealed class TransferRequestedHandler(AccountDbContext db, IInbox inbox, IOutbox outbox)
+    : IKafkaHandler<TransferRequested>
 {
-    protected override async Task HandleAsync(
-        TransferRequested evt,
-        ConsumeResult<string, byte[]> raw,   // key, header, partition, offset
-        IServiceProvider services,           // scope riêng cho message này
-        CancellationToken ct)
+    public async Task HandleAsync(TransferRequested evt, KafkaMessageContext context, CancellationToken ct)
     {
-        var db = services.GetRequiredService<AccountDbContext>();
-        var publisher = services.GetRequiredService<IEventPublisher>();
-        // ... UPDATE có điều kiện (ADR 0002), SaveChanges, rồi publish event kết quả
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        // context.ConsumerGroup = group của consumer CHÍNH, kể cả khi chạy từ retry topic (ADR 0004 mục 5)
+        if (!await inbox.TryMarkProcessedAsync(evt.EventId, context.ConsumerGroup, ct)) return;
+        // ... UPDATE có điều kiện (ADR 0002), ledger, outbox, commit
     }
 }
 ```
 
-Worker làm gì với mỗi message:
+`AddKafkaConsumer<TEvent, THandler>("account-service")` tự suy topic từ `TEvent` (`EventTypes`) và tạo hai consumer:
+
+| Worker | Topic | Group |
+|---|---|---|
+| `KafkaConsumerWorker<TEvent>` | `transfer.requested` | `account-service.transfer-requested` |
+| `KafkaRetryWorker<TEvent>` | `transfer.requested.retry` | `account-service.transfer-requested-retry` |
+
+Worker làm gì với mỗi message (ADR 0004):
 
 | Tình huống | Hành vi |
 |---|---|
-| `HandleAsync` chạy xong | Commit offset (at-least-once: chết trước commit thì message được đọc lại) |
-| `HandleAsync` ném exception | Không commit, `Seek` về đúng offset đó, chờ 1s → 2s → 5s (tối đa) rồi thử lại, mãi mãi. Trong lúc chờ, cả consumer dừng. Giai đoạn 4 thay bằng retry topic + DLQ |
-| Payload không deserialize được (`JsonException`, `UnknownEventTypeException`) | Poison message: log Error rồi commit (bỏ qua). Giai đoạn 4: gửi vào DLQ |
+| Handler chạy xong | Commit offset (at-least-once: chết trước commit thì message được đọc lại) |
+| JSON hỏng / `eventType` lạ / handler ném `PoisonMessageException` | Copy sang `<topic>.dlq` (`x-retry-count = 0`), rồi commit |
+| Handler ném exception khác | Retry tại chỗ: `Seek` lại + chờ 1 s, 2 s; tối đa `Kafka:Retry:InPlaceAttempts` (3) lần |
+| Vẫn lỗi | Copy sang `<topic>.retry` (`x-retry-count = 1`, `x-retry-not-before = now + 5 s`), rồi commit; partition gốc chạy tiếp |
+| Retry worker: chưa tới giờ | `Pause` partition + `Seek` về message, `Resume` khi tới giờ; vẫn gọi `Consume()` (timeout ngắn) để còn trong group |
+| Retry worker: vòng n lỗi | n < 3 → copy lại `.retry` với n + 1 (delay 30 s, 2 phút); n = 3 → `.dlq` |
+| Copy sang `.retry`/`.dlq` không gửi được | Không commit, seek lại, thử lại sau |
 | `ConsumeException` không fatal (ví dụ topic chưa tạo) | Log Warning, chờ 1s, đọc tiếp |
 | `ConsumeException` fatal | Log Critical, ném ra ngoài → host dừng |
-| App tắt | `Close()` consumer để rời group ngay, các instance khác nhận partition luôn |
+| App tắt | Không commit, không copy; `Close()` consumer để rời group ngay |
+
+Bản copy giữ nguyên byte value, key và header gốc, thêm các header `x-*` (`MessageHeaders`): `x-original-topic/partition/offset`, `x-consumer-group`, `x-retry-count`, `x-retry-not-before`, `x-error`, `x-error-type`. Thứ tự bắt buộc: **đợi broker ack bản copy rồi mới commit offset**.
+
+Rút ngắn delay khi thí nghiệm: `Kafka__Retry__RetryDelays__0=00:00:02` (các phần tử không đặt giữ giá trị mặc định 5 s / 30 s / 2 phút). Xem DLQ và replay: `tools/DlqReplay`.
 
 Lưu ý khi viết handler:
 
-- Mỗi message (và mỗi lần retry) có **một DI scope mới**: resolve `DbContext` từ `services`, không inject `DbContext` vào constructor của worker (worker là singleton).
-- Handler phải chịu được việc nhận trùng (at-least-once): gọi `IInbox.TryMarkProcessedAsync(evt.EventId, GroupId, ct)` (`src/Shared/Inbox/`) trong cùng transaction với thay đổi nghiệp vụ.
-- Muốn đổi thời gian chờ retry: override `GetRetryDelay(int attempt)`.
-- `Logger` (protected) dùng được trong handler; mọi log trong lúc xử lý tự có `Topic`, `Partition`, `Offset`.
+- Handler chịu được việc nhận trùng (at-least-once): gọi `IInbox.TryMarkProcessedAsync(evt.EventId, context.ConsumerGroup, ct)` (`src/Shared/Inbox/`) trong cùng transaction với thay đổi nghiệp vụ.
+- Ném exception = rollback cả transaction (kể cả dòng inbox), nên xử lý lại từ retry topic hoặc replay từ DLQ chạy như lần đầu.
+- Chỉ dùng `PoisonMessageException` cho message không bao giờ xử lý được; kết quả nghiệp vụ (không đủ tiền...) là event, không phải exception.
+- Mọi log trong lúc xử lý tự có `Topic`, `Partition`, `Offset`.

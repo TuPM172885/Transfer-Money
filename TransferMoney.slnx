@@ -9,6 +9,9 @@
     <Project Path="src/Shared/Shared.csproj" />
     <Project Path="src/TransferService/TransferService.csproj" />
   </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/DlqReplay/DlqReplay.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/AccountService.Tests/AccountService.Tests.csproj" />
     <Project Path="tests/EndToEnd.Tests/EndToEnd.Tests.csproj" />

@@ -17,6 +17,23 @@ public static class MoneyMessageValidator
     /// <returns>null if the message is valid, otherwise a short description of the problem (for the log).</returns>
     public static string? Validate(Guid fromAccountId, Guid toAccountId, decimal amount)
     {
+        if (ValidateAmount(amount) is { } problem)
+        {
+            return problem;
+        }
+
+        if (fromAccountId == toAccountId)
+        {
+            return "source and destination account are the same";
+        }
+
+        return null;
+    }
+
+    /// <summary>Amount only (&gt; 0, at most 2 decimals, fits numeric(18,2)), e.g. for a refund.</summary>
+    /// <returns>null if the amount is valid, otherwise a short description of the problem.</returns>
+    public static string? ValidateAmount(decimal amount)
+    {
         if (amount <= 0)
         {
             return $"amount must be > 0 (was {amount})";
@@ -30,11 +47,6 @@ public static class MoneyMessageValidator
         if (amount > MaxAmount)
         {
             return $"amount does not fit numeric(18,2) (was {amount})";
-        }
-
-        if (fromAccountId == toAccountId)
-        {
-            return "source and destination account are the same";
         }
 
         return null;

@@ -4,12 +4,15 @@ using Serilog;
 using TransferMoney.AccountService.Api;
 using TransferMoney.AccountService.Consumers;
 using TransferMoney.AccountService.Data;
+using TransferMoney.AccountService.Experiments;
+using TransferMoney.Shared.Contracts;
 using TransferMoney.Shared.Inbox;
 using TransferMoney.Shared.Kafka;
 using TransferMoney.Shared.Outbox;
 
-// Phase 3: account API + the two saga consumers (debit, credit), with the transactional outbox and an idempotent
-// consumer (processed_messages). No refunds yet (phase 4), no Redis cache (phase 5).
+// Phase 4: account API + the saga consumers (debit, credit, refund) with the transactional outbox, an idempotent
+// consumer (processed_messages), compensation (credit failed -> refund) and retry topics + DLQ (ADR 0004).
+// No Redis cache yet (phase 5).
 
 // Bootstrap logger: lets us log errors that happen before the host is built.
 Log.Logger = new LoggerConfiguration()
@@ -38,8 +41,14 @@ try
     // Events are written to outbox_messages in the handler's transaction; OutboxPublisher sends them.
     builder.Services.AddOutbox<AccountDbContext>();
     builder.Services.AddInbox<AccountDbContext>();
-    builder.Services.AddKafkaConsumer<TransferRequestedConsumer>();
-    builder.Services.AddKafkaConsumer<CreditRequestedConsumer>();
+    // One line per consumed topic: a consumer of <topic> plus a retry consumer of <topic>.retry, same handler
+    // (failures: in-place retries -> <topic>.retry rounds -> <topic>.dlq, see ADR 0004 and Kafka:Retry).
+    builder.Services.AddKafkaConsumer<TransferRequested, TransferRequestedHandler>(ConsumerGroups.Service);
+    builder.Services.AddKafkaConsumer<CreditRequested, CreditRequestedHandler>(ConsumerGroups.Service);
+    builder.Services.AddKafkaConsumer<RefundRequested, RefundRequestedHandler>(ConsumerGroups.Service);
+
+    // EXPERIMENT-ONLY switches (all unset by default), see ExperimentOptions.
+    builder.Services.Configure<ExperimentOptions>(builder.Configuration.GetSection(ExperimentOptions.SectionName));
 
     var app = builder.Build();
 

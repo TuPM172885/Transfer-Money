@@ -57,4 +57,23 @@ public static class BalanceCommands
                 .SetProperty(a => a.UpdatedAt, DateTimeOffset.UtcNow), ct);
         return rows == 1;
     }
+
+    /// <summary>
+    /// Compensation: <c>UPDATE accounts SET balance = balance + @amount, version = version + 1, updated_at = @now
+    /// WHERE id = @id</c> — <b>no status check</b> (ADR 0002 section 2): the money goes back to the source account
+    /// even if it was locked after the debit.
+    /// </summary>
+    /// <returns>true if the account was credited back; false only if the account does not exist.</returns>
+    public static async Task<bool> RefundAsync(this AccountDbContext db, Guid accountId, decimal amount, CancellationToken ct)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(amount);
+
+        var rows = await db.Accounts
+            .Where(a => a.Id == accountId)
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(a => a.Balance, a => a.Balance + amount)
+                .SetProperty(a => a.Version, a => a.Version + 1)
+                .SetProperty(a => a.UpdatedAt, DateTimeOffset.UtcNow), ct);
+        return rows == 1;
+    }
 }

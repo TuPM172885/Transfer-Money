@@ -1,6 +1,10 @@
 namespace TransferMoney.AccountService.Consumers;
 
-/// <summary>Values of <c>AccountDebitFailed.reason</c> (shown to the user as the transfer's failure reason).</summary>
+/// <summary>
+/// Values of <c>AccountDebitFailed.reason</c>, also used for <c>AccountCreditFailed.reason</c> /
+/// <c>RefundRequested.reason</c> / <c>AccountRefunded.reason</c> (ADR 0004 section 1). Shown to the user as the transfer's
+/// failure reason.
+/// </summary>
 public static class DebitFailureReasons
 {
     public const string AccountNotFound = "ACCOUNT_NOT_FOUND";

@@ -1,8 +1,11 @@
+using Confluent.Kafka;
+
 namespace TransferMoney.Shared.Kafka;
 
 /// <summary>
 /// Sends an already-serialized message. Used by the outbox publisher, which stores the event as bytes in
-/// <c>outbox_messages</c> and must send exactly those bytes (same <c>eventId</c>) on every retry.
+/// <c>outbox_messages</c> and must send exactly those bytes (same <c>eventId</c>) on every retry, and by the consumer
+/// workers to copy a failed message byte-for-byte to its retry/DLQ topic (ADR 0004).
 /// Register with <see cref="KafkaServiceCollectionExtensions.AddKafkaPublisher"/>; it shares the one
 /// producer of <see cref="KafkaEventPublisher"/>.
 /// </summary>
@@ -16,4 +19,11 @@ public interface IRawKafkaProducer
     /// <param name="ct">Cancels waiting for the acknowledgement. The message may still be delivered.</param>
     /// <exception cref="Confluent.Kafka.ProduceException{TKey, TValue}">Delivery failed.</exception>
     Task ProduceAsync(string topic, string key, byte[] value, string eventType, CancellationToken ct = default);
+
+    /// <summary>
+    /// Sends <paramref name="message"/> as it is (key, value and every header; the key may be null) and waits for the
+    /// broker's acknowledgement (Acks=All). Used to copy a consumed message to <c>&lt;topic&gt;.retry</c> / <c>.dlq</c>.
+    /// </summary>
+    /// <exception cref="ProduceException{TKey, TValue}">Delivery failed.</exception>
+    Task ProduceAsync(string topic, Message<string, byte[]> message, CancellationToken ct = default);
 }

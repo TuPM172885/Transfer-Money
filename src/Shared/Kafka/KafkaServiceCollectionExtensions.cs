@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using TransferMoney.Shared.Contracts;
 
 namespace TransferMoney.Shared.Kafka;
 
@@ -18,6 +19,10 @@ public static class KafkaServiceCollectionExtensions
             .Bind(configuration.GetSection(KafkaOptions.SectionName))
             .Validate(o => !string.IsNullOrWhiteSpace(o.BootstrapServers),
                 $"{KafkaOptions.SectionName}:BootstrapServers is required.")
+            .Validate(o => o.Retry.InPlaceAttempts >= 1,
+                $"{KafkaOptions.SectionName}:Retry:InPlaceAttempts must be >= 1.")
+            .Validate(o => o.Retry.RetryDelays is null || o.Retry.RetryDelays.All(d => d >= TimeSpan.Zero),
+                $"{KafkaOptions.SectionName}:Retry:RetryDelays must not be negative.")
             .ValidateOnStart();
 
         return services;
@@ -36,14 +41,33 @@ public static class KafkaServiceCollectionExtensions
     }
 
     /// <summary>
-    /// Registers a consumer worker (a subclass of <see cref="KafkaConsumerWorker{TEvent}"/>) as a hosted
-    /// service: it starts with the app and stops (leaving the consumer group) on shutdown.
-    /// Requires <see cref="AddKafkaOptions"/>. Call once per worker.
+    /// Registers one consumer of <typeparamref name="TEvent"/>'s topic: the scoped <typeparamref name="THandler"/>, a
+    /// <see cref="KafkaConsumerWorker{TEvent}"/> for the original topic and its twin <see cref="KafkaRetryWorker{TEvent}"/>
+    /// for <c>&lt;topic&gt;.retry</c> (ADR 0004). Two hosted services, two consumer groups:
+    /// <c>&lt;service&gt;.&lt;topic&gt;</c> and <c>&lt;service&gt;.&lt;topic&gt;-retry</c>.
+    /// Requires <see cref="AddKafkaOptions"/>.
     /// </summary>
-    public static IServiceCollection AddKafkaConsumer<TWorker>(this IServiceCollection services)
-        where TWorker : class, IHostedService
+    /// <example><c>builder.Services.AddKafkaConsumer&lt;CreditRequested, CreditRequestedHandler&gt;("account-service");</c></example>
+    /// <param name="services">The service collection.</param>
+    /// <param name="service">Service part of the group ids, e.g. <c>account-service</c>.</param>
+    /// <typeparam name="TEvent">Event type; its topic comes from <see cref="EventTypes"/> (one event type per topic).</typeparam>
+    /// <typeparam name="THandler">Business logic, shared by both workers.</typeparam>
+    public static IServiceCollection AddKafkaConsumer<TEvent, THandler>(this IServiceCollection services, string service)
+        where TEvent : IntegrationEvent
+        where THandler : class, IKafkaHandler<TEvent>
     {
-        services.AddHostedService<TWorker>();
+        var topic = EventTypes.All.Single(e => e.ClrType == typeof(TEvent)).Topic;
+        var registration = new KafkaConsumerRegistration(service, topic, typeof(THandler));
+
+        services.AddKafkaPublisher(); // the workers copy failed messages to .retry / .dlq with the shared producer
+        services.TryAddScoped<THandler>();
+
+        // AddSingleton<IHostedService>(factory) rather than AddHostedService: the latter de-duplicates by
+        // implementation type, and every worker needs its own registration object.
+        services.AddSingleton<IHostedService>(sp =>
+            ActivatorUtilities.CreateInstance<KafkaConsumerWorker<TEvent>>(sp, registration));
+        services.AddSingleton<IHostedService>(sp =>
+            ActivatorUtilities.CreateInstance<KafkaRetryWorker<TEvent>>(sp, registration));
         return services;
     }
 
