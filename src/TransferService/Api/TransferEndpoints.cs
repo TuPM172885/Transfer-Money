@@ -3,11 +3,13 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using StackExchange.Redis;
 using TransferMoney.Shared.Contracts;
 using TransferMoney.Shared.Outbox;
 using TransferMoney.TransferService.Data;
 using TransferMoney.TransferService.Domain;
+using TransferMoney.TransferService.Experiments;
 using TransferMoney.TransferService.Idempotency;
 
 namespace TransferMoney.TransferService.Api;
@@ -60,6 +62,7 @@ public static class TransferEndpoints
         IdempotencyStore idempotency,
         TransferDbContext db,
         IOutbox outbox,
+        IOptions<ExperimentOptions> experiments,
         ILoggerFactory loggerFactory)
     {
         var logger = loggerFactory.CreateLogger(typeof(TransferEndpoints));
@@ -145,7 +148,9 @@ public static class TransferEndpoints
 
             // Key = fromAccountId: all debits of one account land on the same partition of transfer.requested,
             // so Account Service processes them in the order they were requested (ADR 0001 section 3).
-            outbox.Add(evt, transfer.FromAccountId);
+            // EXPERIMENT ONLY (Experiments:RandomTransferRequestedKey, PLAN 10.3 variant A): a random key breaks that order.
+            var key = experiments.Value.RandomTransferRequestedKey ? Guid.NewGuid() : transfer.FromAccountId;
+            outbox.Add(evt, key);
 
             await db.SaveChangesAsync();
             commitAttempted = true;

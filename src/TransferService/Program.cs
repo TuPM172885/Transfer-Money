@@ -8,6 +8,7 @@ using TransferMoney.Shared.Outbox;
 using TransferMoney.TransferService.Api;
 using TransferMoney.TransferService.Consumers;
 using TransferMoney.TransferService.Data;
+using TransferMoney.TransferService.Experiments;
 using TransferMoney.TransferService.Idempotency;
 using TransferMoney.TransferService.Saga;
 
@@ -56,7 +57,16 @@ try
     builder.Services.AddKafkaConsumer<AccountCreditFailed, AccountResultHandler<AccountCreditFailed>>(service);
     builder.Services.AddKafkaConsumer<AccountRefunded, AccountResultHandler<AccountRefunded>>(service);
 
+    // EXPERIMENT-ONLY switches (all off by default), see ExperimentOptions.
+    builder.Services.Configure<ExperimentOptions>(builder.Configuration.GetSection(ExperimentOptions.SectionName));
+
     var app = builder.Build();
+
+    // Make experiment flags impossible to miss in the log.
+    foreach (var flag in app.Services.GetRequiredService<IOptions<ExperimentOptions>>().Value.DescribeActiveFlags())
+    {
+        app.Logger.LogWarning("EXPERIMENT FLAG ON: {Flag}", flag);
+    }
 
     // Local dev convenience: create transfer_db and apply pending migrations at startup.
     // In production you would run migrations as a separate deployment step instead.

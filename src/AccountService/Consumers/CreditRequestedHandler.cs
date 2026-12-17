@@ -28,10 +28,14 @@ public sealed class CreditRequestedHandler(
     public async Task HandleAsync(CreditRequested evt, KafkaMessageContext context, CancellationToken ct)
     {
         var transferId = evt.CorrelationId;
+        var experiment = experiments.Value;
+
+        // EXPERIMENT ONLY (Experiments:ConsumerDelayMs, 0 by default): slow consumer, to build visible lag.
+        await experiment.DelayConsumerAsync(ct);
 
         // EXPERIMENT ONLY (Experiments:FailCreditForAccountId, unset by default): simulate a bug for one destination
         // account so the message goes through in-place retries, the retry topic and finally the DLQ.
-        if (experiments.Value.FailCreditForAccountId is { } failFor && failFor == evt.ToAccountId)
+        if (experiment.FailCreditForAccountId is { } failFor && failFor == evt.ToAccountId)
         {
             throw new InvalidOperationException(
                 $"Experiment: credit to {evt.ToAccountId} fails on purpose (Experiments:FailCreditForAccountId).");
@@ -57,7 +61,11 @@ public sealed class CreditRequestedHandler(
             throw new PoisonMessageException($"Invalid CreditRequested {evt.EventId} for transfer {transferId}: {invalid}");
         }
 
-        if (!await db.TryCreditAsync(evt.ToAccountId, evt.Amount, ct))
+        // (Experiments:UnsafeReadModifyWrite switches to the broken read-modify-write of PLAN 10.3 variant C.)
+        var credited = experiment.UnsafeReadModifyWrite
+            ? await db.UnsafeTryCreditAsync(evt.ToAccountId, evt.Amount, experiment.UnsafeDelayMs, ct)
+            : await db.TryCreditAsync(evt.ToAccountId, evt.Amount, ct);
+        if (!credited)
         {
             // Destination missing or not ACTIVE. The source was already debited, so the money must go back.
             await CommitCreditFailedAsync(tx, evt, await GetCreditFailureReasonAsync(evt, ct), ct);

@@ -59,11 +59,27 @@ try
     // Local dev convenience: apply pending migrations and seed demo accounts at startup.
     // In production you would run migrations as a separate deployment step (dotnet ef database update
     // or a migration bundle), not from every app instance at the same time.
+    // Several instances on one host (PLAN 10.1, e.g. `dotnet run --project src/AccountService --no-launch-profile
+    // --urls http://localhost:5012`) may start at the same time against the same account_db. That is safe:
+    // - MigrateAsync takes a database-wide migration lock (EF Core 9+), so one instance applies the migrations and the
+    //   others wait, then find nothing pending;
+    // - DemoAccounts.SeedAsync uses INSERT ... ON CONFLICT DO NOTHING;
+    // - the outbox publishers use FOR UPDATE SKIP LOCKED and the consumers join the same groups (partitions are split);
+    // - only the HTTP port must differ (--urls overrides "Urls" from appsettings.json).
+    // On a brand-new database EF logs one "Failed executing DbCommand ... __EFMigrationsHistory" ERR per instance: that is
+    // EF probing for the history table before creating it, not a failure. Build once and start the instances with
+    // --no-build, otherwise parallel `dotnet run` builds fight over the same obj/ folder.
     await using (var scope = app.Services.CreateAsyncScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<AccountDbContext>();
         await db.Database.MigrateAsync();
         await DemoAccounts.SeedAsync(db);
+    }
+
+    // Make experiment flags impossible to miss in the log: they deliberately break the service.
+    foreach (var flag in app.Services.GetRequiredService<IOptions<ExperimentOptions>>().Value.DescribeActiveFlags())
+    {
+        app.Logger.LogWarning("EXPERIMENT FLAG ON: {Flag}", flag);
     }
 
     app.UseSerilogRequestLogging();
