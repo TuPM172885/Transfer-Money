@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createTransfer, fetchAccounts, fetchLedger, fetchTransfers } from './api';
 import type { Account, LedgerEntry, Transfer, TransferUpdate } from './types';
+import { mergeTransfer, mergeTransferList } from './transferMerge';
 import { useTransferHub, type HubState } from './useTransferHub';
 
 const fmt = new Intl.NumberFormat('vi-VN');
@@ -31,7 +32,8 @@ export default function App() {
 
   const loadTransfers = useCallback(async () => {
     try {
-      setTransfers(await fetchTransfers());
+      const fetched = await fetchTransfers();
+      setTransfers((prev) => mergeTransferList(prev, fetched));
     } catch (e) {
       setError(`Không tải được lịch sử chuyển tiền: ${(e as Error).message}`);
     }
@@ -44,9 +46,15 @@ export default function App() {
         const idx = prev.findIndex((t) => t.id === u.transferId);
         if (idx >= 0) {
           const cur = prev[idx];
-          if (new Date(u.occurredAt) < new Date(cur.updatedAt)) return prev; // stale
+          const merged = mergeTransfer(cur, {
+            ...cur,
+            status: u.status,
+            failureReason: u.reason ?? cur.failureReason,
+            updatedAt: u.occurredAt,
+          });
+          if (merged === cur) return prev; // stale or downgrade
           const next = [...prev];
-          next[idx] = { ...cur, status: u.status, failureReason: u.reason ?? cur.failureReason, updatedAt: u.occurredAt };
+          next[idx] = merged;
           return next;
         }
         if (!u.fromAccountId || !u.toAccountId || u.amount == null) return prev;

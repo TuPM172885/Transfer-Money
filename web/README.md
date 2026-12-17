@@ -23,7 +23,9 @@ npm run build   # type-check + build production
 Cần thêm hạ tầng (Kafka, Postgres, Redis) - xem README gốc / `docker-compose.yml`.
 
 Vite dev server proxy sẵn các đường dẫn trên (xem `vite.config.ts`), nên trình duyệt chỉ gọi `localhost:5173`.
-Muốn gọi trực tiếp, đặt `VITE_API_URL` (xem `.env.example`).
+`VITE_API_URL` là MỘT base URL dùng chung cho mọi call (REST + SignalR), chỉ đặt khi chạy sau một reverse proxy/gateway
+duy nhất route `/api/accounts`, `/api/transfers` và `/hubs` tới đúng service. Không trỏ nó vào một service đơn lẻ vì
+3 service chạy trên 3 cổng khác nhau. Mặc định (rỗng) dùng Vite dev proxy (xem `.env.example`).
 
 ## Demo idempotency
 

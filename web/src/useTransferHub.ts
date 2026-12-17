@@ -4,6 +4,11 @@ import type { TransferUpdate } from './types';
 
 export type HubState = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
+// Never returns null, so the client keeps retrying forever (backoff capped at 10s).
+const retryForever: signalR.IRetryPolicy = {
+  nextRetryDelayInMilliseconds: ({ previousRetryCount }) => [0, 1000, 3000, 5000][previousRetryCount] ?? 10000,
+};
+
 /** Keeps one SignalR connection alive (automatic reconnect) and forwards TransferUpdated events. */
 export function useTransferHub(onUpdate: (u: TransferUpdate) => void, onReconnected: () => void) {
   const [state, setState] = useState<HubState>('connecting');
@@ -12,7 +17,7 @@ export function useTransferHub(onUpdate: (u: TransferUpdate) => void, onReconnec
     const base = import.meta.env.VITE_API_URL ?? '';
     const conn = new signalR.HubConnectionBuilder()
       .withUrl(`${base}/hubs/transfers`)
-      .withAutomaticReconnect([0, 1000, 3000, 5000, 10000])
+      .withAutomaticReconnect(retryForever)
       .build();
 
     conn.on('TransferUpdated', (u: TransferUpdate) => onUpdate(u));
@@ -21,7 +26,6 @@ export function useTransferHub(onUpdate: (u: TransferUpdate) => void, onReconnec
       setState('connected');
       onReconnected(); // events may have been missed while offline
     });
-    conn.onclose(() => setState('disconnected'));
 
     let cancelled = false;
     // withAutomaticReconnect does not cover the FIRST connect, so retry it manually.
@@ -29,7 +33,9 @@ export function useTransferHub(onUpdate: (u: TransferUpdate) => void, onReconnec
       while (!cancelled) {
         try {
           await conn.start();
-          if (!cancelled) setState('connected');
+          if (cancelled) return;
+          setState('connected');
+          onReconnected(); // updates may have been missed before the first connect succeeded
           return;
         } catch {
           if (cancelled) return;
@@ -38,6 +44,12 @@ export function useTransferHub(onUpdate: (u: TransferUpdate) => void, onReconnec
         }
       }
     };
+    // Safety net: if the connection is closed anyway (e.g. server rejected it), start over unless unmounted.
+    conn.onclose(() => {
+      if (cancelled) return;
+      setState('disconnected');
+      void start();
+    });
     void start();
 
     return () => {
